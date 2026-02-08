@@ -22,6 +22,7 @@ from OCP.BRep import BRep_Tool, BRep_Builder
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.TopLoc import TopLoc_Location
 from OCP.gp import gp_Pnt
+from OCP.BRepAdaptor import BRepAdaptor_Surface
 
 from face_db import (
     face_fingerprint, face_fingerprint_raw, save_face_meta,
@@ -30,6 +31,25 @@ from face_db import (
 from core.state import model
 from core.utils import _get_face_color
 from core.metadata import extract_meta_from_step
+
+
+SURF_TYPE_NAMES = {0: "Plane", 1: "Cylinder", 2: "Cone", 3: "Sphere", 4: "Torus"}
+
+
+def _extract_cylinder_info(face):
+    """Extract cylinder axis, center, radius if face is cylindrical."""
+    surf = BRepAdaptor_Surface(face, True)
+    if int(surf.GetType()) != 1:  # GeomAbs_Cylinder
+        return None
+    cyl = surf.Cylinder()
+    ax = cyl.Axis()
+    loc = ax.Location()
+    d = ax.Direction()
+    return {
+        "center": [round(loc.X(), 6), round(loc.Y(), 6), round(loc.Z(), 6)],
+        "axis":   [round(d.X(), 6), round(d.Y(), 6), round(d.Z(), 6)],
+        "radius": round(cyl.Radius(), 6),
+    }
 
 
 def load_step_xcaf(filepath: str, linear_deflection=0.1, angular_deflection=0.5):
@@ -210,6 +230,10 @@ def load_step_xcaf(filepath: str, linear_deflection=0.1, angular_deflection=0.5)
         if idx not in {int(k) for k in embedded_face_meta} and meta:
             db_restored += 1
 
+        raw = face_raws[idx] if idx < len(face_raws) else None
+        surf_name = SURF_TYPE_NAMES.get(raw["surf_type"], "Other") if raw else "Other"
+        cyl_info = _extract_cylinder_info(face) if (raw and raw["surf_type"] == 1) else None
+
         faces_data.append({
             "id": idx,
             "vertices": vertices,
@@ -219,6 +243,8 @@ def load_step_xcaf(filepath: str, linear_deflection=0.1, angular_deflection=0.5)
             "thread": meta.get("thread"),
             "tolerance": meta.get("tolerance"),
             "face_hash": face_hashes[idx] if idx < len(face_hashes) else None,
+            "surfaceType": surf_name,
+            "cylinderInfo": cyl_info,
         })
 
     log.info(f"[TIMER] build response ({len(faces_data)} faces): {time.perf_counter()-t0:.3f}s")

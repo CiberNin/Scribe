@@ -140,6 +140,19 @@ function onThreadFieldChange() {
         .then(d => { if (d.db_updated_count) clog(`DB updated threads for ${d.db_updated_count} faces`, "ok"); })
         .catch(e => clog("set_thread error: " + e, "err"));
 
+    /* Rebuild scene so thread faces move between merged/thread meshes */
+    if (lastFacesData) {
+        const prevSelected = [...selectedFaceIds];
+        /* Update thread metadata in cached face data */
+        for (const fd of lastFacesData) {
+            const rec = faceRegistry.get(fd.id);
+            if (rec) fd.thread = rec.thread;
+        }
+        buildScene(lastFacesData, { fitCamera: false });
+        /* Restore selection */
+        for (const fid of prevSelected) selectFace(fid, true);
+    }
+
     /* Refresh Hole Wizard UI if open */
     loadHoleManager();
 }
@@ -345,6 +358,11 @@ vcDropdownAction('Lighting\u2026', () => {
 vcDropdownToggle('Grid', true, (on) => {
     vcGridOn = on;
     if (gridMesh) gridMesh.visible = on;
+});
+
+vcDropdownToggle('Threads', true, (on) => {
+    vcThreadsOn = on;
+    if (threadMesh) threadMesh.visible = on;
 });
 
 /* Toggle dropdown on menu button click */
@@ -653,9 +671,12 @@ const SELECT_EDGE_COLOR = new THREE.Color(0x2196f3); /* Blue highlight for selec
 const faceRegistry = new Map(); /* faceId → { vertStart, vertCount, originalColor, thread, tolerance, ... } */
 const selectedFaceIds = new Set(); /* selected face IDs (integers) */
 let mergedMesh = null; /* single merged THREE.Mesh */
+let threadMesh = null; /* separate mesh for threaded cylinder faces */
 let mergedEdgeMesh = null; /* merged edge LineSegments (position source for highlight) */
 let highlightEdgeMesh = null; /* overlay LineSegments for selected-face edges */
 let faceGroup = null, edgeGroup = null;
+let lastFacesData = null; /* stored for rebuild on thread change */
+let vcThreadsOn = true;
 let colorSyncTimer = null, pendingSyncFaceId = null, pendingSyncHex = null, activeSyncPromise = null;
 let modelUuid = null;   /* UUID for current model */
 let isDxfModel = false;
@@ -824,13 +845,241 @@ createGridPlane(
 );
 
 /* ══════════════════════════════════════════════════
+   THREAD SHADER
+   ══════════════════════════════════════════════════ */
+
+/* Standard coarse pitches (mm) for metric thread sizes */
+const METRIC_COARSE_PITCH = {
+    "M1": 0.25, "M1.2": 0.25, "M1.4": 0.3, "M1.6": 0.35, "M2": 0.4,
+    "M2.5": 0.45, "M3": 0.5, "M3.5": 0.6, "M4": 0.7, "M5": 0.8,
+    "M6": 1.0, "M7": 1.0, "M8": 1.25, "M10": 1.5, "M12": 1.75,
+    "M14": 2.0, "M16": 2.0, "M18": 2.5, "M20": 2.5, "M22": 2.5,
+    "M24": 3.0, "M27": 3.0, "M30": 3.5, "M33": 3.5, "M36": 4.0,
+    "M39": 4.0, "M42": 4.5, "M45": 4.5, "M48": 5.0, "M52": 5.0,
+    "M56": 5.5, "M60": 5.5, "M64": 6.0,
+};
+
+/* Thread profile half-angles (radians) by type prefix */
+const THREAD_PROFILES = {
+    "UNC": 0.5236, "UNF": 0.5236, "UNEF": 0.5236, "STI": 0.5236, "Keensert": 0.5236,
+    "M ": 0.5236, "MF": 0.5236,
+    "NPT": 0.5236, "NPTF": 0.5236,
+    "BSW": 0.4800, "BSF": 0.4800, "BSPT": 0.4800, "BSPP": 0.4800,
+};
+const DEFAULT_HALF_ANGLE = 0.5236; /* 60-degree V-thread */
+
+function parseThreadPitchMM(thread) {
+    if (!thread) return 1.0;
+    /* 1. Explicit pitch field */
+    if (thread.pitch) {
+        const tpi = thread.pitch.match(/^([\d.]+)\s*TPI$/i);
+        if (tpi) return 25.4 / parseFloat(tpi[1]);
+        const mm = parseFloat(thread.pitch);
+        if (!isNaN(mm) && mm > 0) return mm;
+    }
+    /* 2. TPI embedded in size (e.g. "1/4-20", "#10-24") */
+    if (thread.size) {
+        const m = thread.size.match(/-([\d.]+)$/);
+        if (m) return 25.4 / parseFloat(m[1]);
+        /* 3. Metric coarse lookup */
+        const key = thread.size.match(/^M[\d.]+/)?.[0];
+        if (key && METRIC_COARSE_PITCH[key]) return METRIC_COARSE_PITCH[key];
+    }
+    return 1.0;
+}
+
+function getThreadHalfAngle(threadType) {
+    if (!threadType) return DEFAULT_HALF_ANGLE;
+    for (const prefix in THREAD_PROFILES) {
+        if (threadType.startsWith(prefix)) return THREAD_PROFILES[prefix];
+    }
+    return DEFAULT_HALF_ANGLE;
+}
+
+function computeThreadDepth(pitch, halfAngle) {
+    /* ISO standard: actual depth = 5/8 of theoretical H */
+    return pitch / (2 * Math.tan(halfAngle)) * 0.625;
+}
+
+const THREAD_VERT = /* glsl */`
+/* vec3 color — injected by Three.js via vertexColors:true */
+attribute vec3 aCylCenter;
+attribute vec3 aCylAxis;
+attribute float aCylRadius;
+attribute float aThreadPitch;
+attribute float aThreadProfile;
+attribute float aThreadDepth;
+attribute float aIsInternal;
+attribute float aSelected;
+
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec3 vColor;
+varying vec2 vCylUV;
+varying vec3 vCylCenter;
+varying vec3 vCylAxis;
+varying float vRadius;
+varying float vPitch;
+varying float vProfile;
+varying float vDepth;
+varying float vInternal;
+varying float vSelected;
+
+void main() {
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    vWorldNormal = normalize(mat3(modelMatrix) * normal);
+    vColor = color;
+    vCylCenter = aCylCenter;
+    vCylAxis = aCylAxis;
+    vRadius = aCylRadius;
+    vPitch = aThreadPitch;
+    vProfile = aThreadProfile;
+    vDepth = aThreadDepth;
+    vInternal = aIsInternal;
+    vSelected = aSelected;
+
+    /* Cylinder-local UV: u = angle, v = height along axis */
+    vec3 toPoint = wp.xyz - aCylCenter;
+    float v = dot(toPoint, aCylAxis);
+    vec3 radial = toPoint - v * aCylAxis;
+    vec3 refDir = abs(aCylAxis.z) < 0.99
+        ? normalize(cross(aCylAxis, vec3(0.0, 0.0, 1.0)))
+        : normalize(cross(aCylAxis, vec3(1.0, 0.0, 0.0)));
+    vec3 biDir = cross(aCylAxis, refDir);
+    vCylUV = vec2(atan(dot(radial, biDir), dot(radial, refDir)), v);
+
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+
+const THREAD_FRAG = /* glsl */`
+precision highp float;
+
+#include <common>
+#include <lights_pars_begin>
+
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec3 vColor;
+varying vec2 vCylUV;
+varying vec3 vCylCenter;
+varying vec3 vCylAxis;
+varying float vRadius;
+varying float vPitch;
+varying float vProfile;
+varying float vDepth;
+varying float vInternal;
+varying float vSelected;
+
+uniform float uShowThreads;
+uniform float uShininess;
+uniform vec3  uSpecular;
+
+void main() {
+    vec3 N = normalize(vWorldNormal);
+    vec3 baseColor = vColor;
+
+    /* Selection tint (match merged mesh render-loop behavior) */
+    if (vSelected > 0.5) {
+        baseColor = min(baseColor * 0.6 + vec3(0.847, 0.878, 0.941) * 0.4
+                        + vec3(0.08, 0.10, 0.14), vec3(1.0));
+    }
+
+    if (uShowThreads > 0.5 && vPitch > 0.001) {
+        /* PI2 already defined by #include <common> */
+        /* Helix parameter: number of thread turns at this point */
+        float hp = (vCylUV.y + vCylUV.x * vPitch / PI2) / vPitch;
+        float t = fract(hp);
+        float pattern = abs(t - 0.5) * 2.0; /* 0 = crest, 1 = root */
+
+        /* Anti-aliasing: fade when helix period is sub-pixel */
+        float dhp_dx = dFdx(hp);
+        float dhp_dy = dFdy(hp);
+        /* Suppress atan seam artifacts */
+        if (abs(dFdx(vCylUV.x)) > 3.0) dhp_dx = 0.0;
+        if (abs(dFdy(vCylUV.x)) > 3.0) dhp_dy = 0.0;
+        float pixelSpan = length(vec2(dhp_dx, dhp_dy));
+        float fade = smoothstep(0.5, 0.15, pixelSpan);
+
+        /* Normal perturbation */
+        vec3 toPoint = vWorldPos - vCylCenter;
+        float vCoord = dot(toPoint, vCylAxis);
+        vec3 radial = normalize(toPoint - vCoord * vCylAxis);
+        vec3 tangential = cross(vCylAxis, radial);
+
+        /* Helix direction on unwrapped cylinder surface */
+        vec3 helixDir = normalize(tangential * vRadius
+                                  + vCylAxis * vPitch / PI2);
+        vec3 grooveDir = cross(radial, helixDir);
+
+        /* Thread flank slope: ascending vs descending */
+        float slopeSign = (t < 0.5) ? 1.0 : -1.0;
+        if (vInternal > 0.5) slopeSign = -slopeSign;
+        float slopeMag = tan(vProfile) * fade * 0.25;
+        N = normalize(N + grooveDir * slopeSign * slopeMag);
+
+        /* Subtle darkening in roots for depth cue */
+        float rootDarken = 1.0 - pattern * fade * 0.12;
+        baseColor *= max(rootDarken, 0.75);
+    }
+
+    /* Phong lighting using Three.js light uniforms */
+    vec3 V = normalize(cameraPosition - vWorldPos);
+    vec3 ambient = ambientLightColor * baseColor;
+    vec3 diffuse = vec3(0.0);
+    vec3 spec = vec3(0.0);
+
+    #if NUM_DIR_LIGHTS > 0
+    for (int i = 0; i < NUM_DIR_LIGHTS; i++) {
+        vec3 L = directionalLights[i].direction;
+        vec3 lc = directionalLights[i].color;
+        diffuse += lc * baseColor * max(dot(N, L), 0.0);
+        vec3 H = normalize(L + V);
+        spec += lc * uSpecular * pow(max(dot(N, H), 0.0), uShininess);
+    }
+    #endif
+
+    #if NUM_HEMI_LIGHTS > 0
+    for (int i = 0; i < NUM_HEMI_LIGHTS; i++) {
+        float hDot = dot(N, hemisphereLights[i].direction) * 0.5 + 0.5;
+        diffuse += mix(hemisphereLights[i].groundColor,
+                       hemisphereLights[i].skyColor, hDot) * baseColor;
+    }
+    #endif
+
+    gl_FragColor = vec4(ambient + diffuse + spec, 1.0);
+}`;
+
+function createThreadShaderMaterial() {
+    return new THREE.ShaderMaterial({
+        vertexShader: THREAD_VERT,
+        fragmentShader: THREAD_FRAG,
+        lights: true,
+        side: THREE.DoubleSide,
+        vertexColors: true,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+        uniforms: THREE.UniformsUtils.merge([
+            THREE.UniformsLib.lights,
+            {
+                uShowThreads: { value: 1.0 },
+                uShininess:   { value: 40.0 },
+                uSpecular:    { value: new THREE.Color(0x222222) },
+            }
+        ]),
+    });
+}
+
+/* ══════════════════════════════════════════════════
    VERTEX COLOR HELPER
    ══════════════════════════════════════════════════ */
 function setFaceVertexColor(faceId, color) {
-    if (!mergedMesh) return;
     const record = faceRegistry.get(faceId);
     if (!record) return;
-    const colorAttr = mergedMesh.geometry.getAttribute('color');
+    const target = record.meshType === 'thread' ? threadMesh : mergedMesh;
+    if (!target) return;
+    const colorAttr = target.geometry.getAttribute('color');
     for (let i = 0; i < record.vertCount; i++) {
         colorAttr.setXYZ(record.vertStart + i, color.r, color.g, color.b);
     }
@@ -861,7 +1110,7 @@ function updateEdgeHighlight() {
    HEAT MAP LOGIC
    ══════════════════════════════════════════════════ */
 function applyHeatMap() {
-    if (!isHeatMapActive || !mergedMesh) return;
+    if (!isHeatMapActive || (!mergedMesh && !threadMesh)) return;
 
     for (const [faceId, record] of faceRegistry) {
         /* Save original color before heat map overwrites it */
@@ -895,7 +1144,7 @@ function applyHeatMap() {
 
 function removeHeatMap() {
     isHeatMapActive = false;
-    if (!mergedMesh) return;
+    if (!mergedMesh && !threadMesh) return;
 
     for (const [faceId, record] of faceRegistry) {
         const restoreColor = record.savedColor || record.originalColor || DEFAULT_COLOR;
@@ -1228,7 +1477,7 @@ vcRenderer.domElement.addEventListener('pointerleave', () => {
         const colorAttr = mergedMesh.geometry.getAttribute('color');
         for (const faceId of selectedFaceIds) {
             const record = faceRegistry.get(faceId);
-            if (!record) continue;
+            if (!record || record.meshType !== 'merged') continue;
             const base = record.originalColor;
             const r = Math.min(1, base.r * 0.6 + SELECT_TINT.r * 0.4 + 0.08);
             const g = Math.min(1, base.g * 0.6 + SELECT_TINT.g * 0.4 + 0.10);
@@ -1238,6 +1487,22 @@ vcRenderer.domElement.addEventListener('pointerleave', () => {
             }
         }
         colorAttr.needsUpdate = true;
+    }
+
+    /* Thread mesh selection via aSelected attribute (shader handles tinting) */
+    if (threadMesh) {
+        const selAttr = threadMesh.geometry.getAttribute('aSelected');
+        selAttr.array.fill(0);
+        if (selectedFaceIds.size > 0 && !isColorPickerActive) {
+            for (const faceId of selectedFaceIds) {
+                const record = faceRegistry.get(faceId);
+                if (!record || record.meshType !== 'thread') continue;
+                for (let i = 0; i < record.vertCount; i++) {
+                    selAttr.setX(record.vertStart + i, 1.0);
+                }
+            }
+        }
+        selAttr.needsUpdate = true;
     }
 
     /* Compute fwidth(worldPos.xy) on CPU for the grid plane (Z = const).
@@ -1433,84 +1698,33 @@ dxfUpdateBtn.addEventListener("click", async () => {
 /* ══════════════════════════════════════════════════
    BUILD SCENE
    ══════════════════════════════════════════════════ */
-function buildScene(faces) {
-    if (gridMesh) { scene.remove(gridMesh); gridMesh.geometry.dispose(); gridMesh.material.dispose(); gridMesh = null; }
+function buildScene(faces, { fitCamera = true } = {}) {
+    lastFacesData = faces;
+
+    if (fitCamera && gridMesh) { scene.remove(gridMesh); gridMesh.geometry.dispose(); gridMesh.material.dispose(); gridMesh = null; }
     if (faceGroup) { scene.remove(faceGroup); faceGroup.traverse(c => { if (c.geometry) c.geometry.dispose(); if (c.material) c.material.dispose(); }); }
     if (edgeGroup) { scene.remove(edgeGroup); edgeGroup.traverse(c => { if (c.geometry) c.geometry.dispose(); if (c.material) c.material.dispose(); }); }
     if (highlightEdgeMesh) { scene.remove(highlightEdgeMesh); highlightEdgeMesh.geometry.dispose(); highlightEdgeMesh.material.dispose(); }
-    faceRegistry.clear(); selectedFaceIds.clear(); mergedMesh = null; mergedEdgeMesh = null; highlightEdgeMesh = null;
+    faceRegistry.clear(); selectedFaceIds.clear();
+    mergedMesh = null; threadMesh = null; mergedEdgeMesh = null; highlightEdgeMesh = null;
     faceGroup = new THREE.Group();
     edgeGroup = new THREE.Group();
 
-    /* 1. Sum totals */
-    let totalVerts = 0, totalIndices = 0;
-    for (const fd of faces) {
-        const vCount = fd.vertices.length / 3;
-        totalVerts += vCount;
-        totalIndices += (fd.indices?.length) || vCount;
-    }
-
-    /* 2. Allocate merged typed arrays */
-    const positions = new Float32Array(totalVerts * 3);
-    const normals = new Float32Array(totalVerts * 3);
-    const colors = new Float32Array(totalVerts * 3);
-    const faceIdArr = new Int32Array(totalVerts);
-    const indices = new Uint32Array(totalIndices);
-
-    /* 3. Fill buffers face-by-face */
-    let vertOffset = 0, indexOffset = 0;
+    /* Edge extraction arrays (shared by both mesh groups) */
     const edgeArrays = [];
-    const edgeFaceIdMap = []; /* parallel: { faceId, vertCount } per entry */
+    const edgeFaceIdMap = [];
     let totalEdgeFloats = 0;
 
-    for (const fd of faces) {
-        const vCount = fd.vertices.length / 3;
-        const srcIndices = fd.indices || [];
-        const iCount = srcIndices.length || vCount;
-
-        /* Positions */
-        positions.set(fd.vertices, vertOffset * 3);
-
-        /* Normals (copy if provided) */
-        if (fd.normals?.length) {
-            normals.set(fd.normals, vertOffset * 3);
-        }
-
-        /* Vertex colors */
-        const faceColor = fd.color ? new THREE.Color(fd.color) : DEFAULT_COLOR.clone();
-        for (let v = 0; v < vCount; v++) {
-            const ci = (vertOffset + v) * 3;
-            colors[ci] = faceColor.r;
-            colors[ci + 1] = faceColor.g;
-            colors[ci + 2] = faceColor.b;
-        }
-
-        /* FaceId attribute */
-        faceIdArr.fill(fd.id, vertOffset, vertOffset + vCount);
-
-        /* Indices with vertex offset */
-        if (srcIndices.length) {
-            for (let i = 0; i < srcIndices.length; i++) {
-                indices[indexOffset + i] = srcIndices[i] + vertOffset;
-            }
-        } else {
-            for (let i = 0; i < vCount; i++) {
-                indices[indexOffset + i] = vertOffset + i;
-            }
-        }
-
-        /* Temp geometry for normals computation + edge extraction */
+    function _extractEdgesAndNormals(fd) {
         const tmpGeo = new THREE.BufferGeometry();
         tmpGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(fd.vertices), 3));
-        if (srcIndices.length) tmpGeo.setIndex(new THREE.BufferAttribute(new Uint32Array(srcIndices), 1));
-
-        if (!fd.normals?.length) {
-            tmpGeo.computeVertexNormals();
-            normals.set(tmpGeo.getAttribute('normal').array, vertOffset * 3);
-        } else {
+        const srcIdx = fd.indices || [];
+        if (srcIdx.length) tmpGeo.setIndex(new THREE.BufferAttribute(new Uint32Array(srcIdx), 1));
+        if (fd.normals?.length) {
             tmpGeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(fd.normals), 3));
+        } else {
+            tmpGeo.computeVertexNormals();
         }
-
         const edgeGeo = new THREE.EdgesGeometry(tmpGeo, 15);
         const edgePos = edgeGeo.getAttribute('position');
         if (edgePos) {
@@ -1520,45 +1734,205 @@ function buildScene(faces) {
             totalEdgeFloats += arr.length;
         }
         edgeGeo.dispose();
-        tmpGeo.dispose();
-
-        /* Register face */
-        faceRegistry.set(fd.id, {
-            faceId: fd.id,
-            vertStart: vertOffset,
-            vertCount: vCount,
-            indexStart: indexOffset,
-            indexCount: iCount,
-            originalColor: faceColor.clone(),
-            savedColor: null,
-            thread: fd.thread || null,
-            tolerance: fd.tolerance || null,
-            triCount: Math.floor(iCount / 3),
-            surfaceType: null,
-        });
-
-        vertOffset += vCount;
-        indexOffset += iCount;
+        return tmpGeo; /* caller reads computed normals, then disposes */
     }
 
-    /* 4. Create single merged mesh */
-    const mergedGeo = new THREE.BufferGeometry();
-    mergedGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    mergedGeo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-    mergedGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    mergedGeo.setAttribute('faceId', new THREE.BufferAttribute(faceIdArr, 1));
-    mergedGeo.setIndex(new THREE.BufferAttribute(indices, 1));
+    /* ── Partition faces into normal vs threaded ───────── */
+    const normalFaces = [];
+    const threadedFaces = [];
+    for (const fd of faces) {
+        if (fd.thread?.type && fd.thread.type !== "None" && fd.cylinderInfo) {
+            threadedFaces.push(fd);
+        } else {
+            normalFaces.push(fd);
+        }
+    }
 
-    const mergedMat = new THREE.MeshPhongMaterial({
-        vertexColors: true,
-        side: THREE.DoubleSide,
-        shininess: 40,
-        specular: new THREE.Color(0x222222),
-    });
-    mergedMesh = new THREE.Mesh(mergedGeo, mergedMat);
-    faceGroup.add(mergedMesh);
+    /* ── 1. Normal faces → merged Phong mesh ──────────── */
+    let nTotalVerts = 0, nTotalIdx = 0;
+    for (const fd of normalFaces) {
+        const vc = fd.vertices.length / 3;
+        nTotalVerts += vc;
+        nTotalIdx += (fd.indices?.length) || vc;
+    }
 
-    /* 5. Merge edges into single LineSegments */
+    if (nTotalVerts > 0) {
+        const positions = new Float32Array(nTotalVerts * 3);
+        const normals   = new Float32Array(nTotalVerts * 3);
+        const colors    = new Float32Array(nTotalVerts * 3);
+        const faceIdArr = new Int32Array(nTotalVerts);
+        const indicesArr = new Uint32Array(nTotalIdx);
+        let vertOff = 0, idxOff = 0;
+
+        for (const fd of normalFaces) {
+            const vCount = fd.vertices.length / 3;
+            const srcIndices = fd.indices || [];
+            const iCount = srcIndices.length || vCount;
+
+            positions.set(fd.vertices, vertOff * 3);
+            if (fd.normals?.length) normals.set(fd.normals, vertOff * 3);
+
+            const faceColor = fd.color ? new THREE.Color(fd.color) : DEFAULT_COLOR.clone();
+            for (let v = 0; v < vCount; v++) {
+                const ci = (vertOff + v) * 3;
+                colors[ci] = faceColor.r; colors[ci + 1] = faceColor.g; colors[ci + 2] = faceColor.b;
+            }
+            faceIdArr.fill(fd.id, vertOff, vertOff + vCount);
+
+            if (srcIndices.length) {
+                for (let i = 0; i < srcIndices.length; i++) indicesArr[idxOff + i] = srcIndices[i] + vertOff;
+            } else {
+                for (let i = 0; i < vCount; i++) indicesArr[idxOff + i] = vertOff + i;
+            }
+
+            const tmpGeo = _extractEdgesAndNormals(fd);
+            if (!fd.normals?.length) normals.set(tmpGeo.getAttribute('normal').array, vertOff * 3);
+            tmpGeo.dispose();
+
+            faceRegistry.set(fd.id, {
+                faceId: fd.id, vertStart: vertOff, vertCount: vCount,
+                indexStart: idxOff, indexCount: iCount,
+                originalColor: faceColor.clone(), savedColor: null,
+                thread: fd.thread || null, tolerance: fd.tolerance || null,
+                triCount: Math.floor(iCount / 3),
+                surfaceType: fd.surfaceType || null,
+                cylinderInfo: fd.cylinderInfo || null,
+                meshType: 'merged',
+            });
+            vertOff += vCount; idxOff += iCount;
+        }
+
+        const mergedGeo = new THREE.BufferGeometry();
+        mergedGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        mergedGeo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+        mergedGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        mergedGeo.setAttribute('faceId', new THREE.BufferAttribute(faceIdArr, 1));
+        mergedGeo.setIndex(new THREE.BufferAttribute(indicesArr, 1));
+
+        mergedMesh = new THREE.Mesh(mergedGeo, new THREE.MeshPhongMaterial({
+            vertexColors: true, side: THREE.DoubleSide,
+            shininess: 40, specular: new THREE.Color(0x222222),
+        }));
+        faceGroup.add(mergedMesh);
+    }
+
+    /* ── 2. Threaded faces → custom shader mesh ───────── */
+    if (threadedFaces.length > 0) {
+        let tTotalVerts = 0, tTotalIdx = 0;
+        for (const fd of threadedFaces) {
+            const vc = fd.vertices.length / 3;
+            tTotalVerts += vc;
+            tTotalIdx += (fd.indices?.length) || vc;
+        }
+
+        const tPos  = new Float32Array(tTotalVerts * 3);
+        const tNrm  = new Float32Array(tTotalVerts * 3);
+        const tCol  = new Float32Array(tTotalVerts * 3);
+        const tFid  = new Int32Array(tTotalVerts);
+        const tIdx  = new Uint32Array(tTotalIdx);
+        const tCylC = new Float32Array(tTotalVerts * 3);
+        const tCylA = new Float32Array(tTotalVerts * 3);
+        const tCylR = new Float32Array(tTotalVerts);
+        const tPtch = new Float32Array(tTotalVerts);
+        const tProf = new Float32Array(tTotalVerts);
+        const tDep  = new Float32Array(tTotalVerts);
+        const tInt  = new Float32Array(tTotalVerts);
+        const tSel  = new Float32Array(tTotalVerts);
+
+        let tVertOff = 0, tIdxOff = 0;
+
+        for (const fd of threadedFaces) {
+            const vCount = fd.vertices.length / 3;
+            const srcIndices = fd.indices || [];
+            const iCount = srcIndices.length || vCount;
+            const cyl = fd.cylinderInfo;
+
+            tPos.set(fd.vertices, tVertOff * 3);
+            if (fd.normals?.length) tNrm.set(fd.normals, tVertOff * 3);
+
+            const faceColor = fd.color ? new THREE.Color(fd.color) : DEFAULT_COLOR.clone();
+            for (let v = 0; v < vCount; v++) {
+                const ci = (tVertOff + v) * 3;
+                tCol[ci] = faceColor.r; tCol[ci + 1] = faceColor.g; tCol[ci + 2] = faceColor.b;
+            }
+            tFid.fill(fd.id, tVertOff, tVertOff + vCount);
+
+            if (srcIndices.length) {
+                for (let i = 0; i < srcIndices.length; i++) tIdx[tIdxOff + i] = srcIndices[i] + tVertOff;
+            } else {
+                for (let i = 0; i < vCount; i++) tIdx[tIdxOff + i] = tVertOff + i;
+            }
+
+            /* Thread parameters from metadata */
+            const pitch = parseThreadPitchMM(fd.thread);
+            const halfAngle = getThreadHalfAngle(fd.thread?.type);
+            const depth = computeThreadDepth(pitch, halfAngle);
+
+            /* Internal detection: if normal points toward axis, it's a tapped hole */
+            let isInternal = 0.0;
+            if (fd.normals?.length >= 3) {
+                const nx = fd.normals[0], ny = fd.normals[1], nz = fd.normals[2];
+                const px = fd.vertices[0] - cyl.center[0];
+                const py = fd.vertices[1] - cyl.center[1];
+                const pz = fd.vertices[2] - cyl.center[2];
+                const axDot = px * cyl.axis[0] + py * cyl.axis[1] + pz * cyl.axis[2];
+                const rx = px - axDot * cyl.axis[0];
+                const ry = py - axDot * cyl.axis[1];
+                const rz = pz - axDot * cyl.axis[2];
+                isInternal = (nx * rx + ny * ry + nz * rz) < 0 ? 1.0 : 0.0;
+            }
+
+            /* Per-vertex thread attributes (constant per face) */
+            for (let v = 0; v < vCount; v++) {
+                const ci3 = (tVertOff + v) * 3;
+                const ci1 = tVertOff + v;
+                tCylC[ci3] = cyl.center[0]; tCylC[ci3+1] = cyl.center[1]; tCylC[ci3+2] = cyl.center[2];
+                tCylA[ci3] = cyl.axis[0];   tCylA[ci3+1] = cyl.axis[1];   tCylA[ci3+2] = cyl.axis[2];
+                tCylR[ci1] = cyl.radius;
+                tPtch[ci1] = pitch;
+                tProf[ci1] = halfAngle;
+                tDep[ci1]  = depth;
+                tInt[ci1]  = isInternal;
+            }
+
+            const tmpGeo = _extractEdgesAndNormals(fd);
+            if (!fd.normals?.length) tNrm.set(tmpGeo.getAttribute('normal').array, tVertOff * 3);
+            tmpGeo.dispose();
+
+            faceRegistry.set(fd.id, {
+                faceId: fd.id, vertStart: tVertOff, vertCount: vCount,
+                indexStart: tIdxOff, indexCount: iCount,
+                originalColor: faceColor.clone(), savedColor: null,
+                thread: fd.thread || null, tolerance: fd.tolerance || null,
+                triCount: Math.floor(iCount / 3),
+                surfaceType: fd.surfaceType || null,
+                cylinderInfo: fd.cylinderInfo || null,
+                meshType: 'thread',
+            });
+            tVertOff += vCount; tIdxOff += iCount;
+        }
+
+        const tGeo = new THREE.BufferGeometry();
+        tGeo.setAttribute('position', new THREE.BufferAttribute(tPos, 3));
+        tGeo.setAttribute('normal',   new THREE.BufferAttribute(tNrm, 3));
+        tGeo.setAttribute('color',    new THREE.BufferAttribute(tCol, 3));
+        tGeo.setAttribute('faceId',   new THREE.BufferAttribute(tFid, 1));
+        tGeo.setAttribute('aCylCenter',     new THREE.BufferAttribute(tCylC, 3));
+        tGeo.setAttribute('aCylAxis',       new THREE.BufferAttribute(tCylA, 3));
+        tGeo.setAttribute('aCylRadius',     new THREE.BufferAttribute(tCylR, 1));
+        tGeo.setAttribute('aThreadPitch',   new THREE.BufferAttribute(tPtch, 1));
+        tGeo.setAttribute('aThreadProfile', new THREE.BufferAttribute(tProf, 1));
+        tGeo.setAttribute('aThreadDepth',   new THREE.BufferAttribute(tDep, 1));
+        tGeo.setAttribute('aIsInternal',    new THREE.BufferAttribute(tInt, 1));
+        tGeo.setAttribute('aSelected',      new THREE.BufferAttribute(tSel, 1));
+        tGeo.setIndex(new THREE.BufferAttribute(tIdx, 1));
+
+        threadMesh = new THREE.Mesh(tGeo, createThreadShaderMaterial());
+        threadMesh.visible = vcThreadsOn;
+        faceGroup.add(threadMesh);
+    }
+
+    /* ── 3. Merged edges (both mesh groups contribute) ── */
     mergedEdgeMesh = null;
     highlightEdgeMesh = null;
     if (totalEdgeFloats > 0) {
@@ -1570,7 +1944,6 @@ function buildScene(faces) {
             const info = edgeFaceIdMap[i];
             mergedEdgePositions.set(arr, edgeOffset);
 
-            /* Record edge vertex range in faceRegistry */
             const record = faceRegistry.get(info.faceId);
             if (record) {
                 record.edgeVertStart = edgeVertOffset;
@@ -1589,7 +1962,6 @@ function buildScene(faces) {
         );
         edgeGroup.add(mergedEdgeMesh);
 
-        /* Pre-allocate highlight overlay (same max size, drawn on top) */
         const hlGeo = new THREE.BufferGeometry();
         hlGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(totalEdgeFloats), 3));
         hlGeo.setDrawRange(0, 0);
@@ -1601,17 +1973,15 @@ function buildScene(faces) {
 
     scene.add(faceGroup);
     scene.add(edgeGroup);
-    /* Respect current ViewCube dropdown state */
     edgeGroup.visible = vcEdgesOn;
 
-    fitCameraToGroup(faceGroup);
-
-    const box = new THREE.Box3().setFromObject(faceGroup);
-    createGridPlane(box, modelCentroid);
+    if (fitCamera) {
+        fitCameraToGroup(faceGroup);
+        const box = new THREE.Box3().setFromObject(faceGroup);
+        createGridPlane(box, modelCentroid);
+    }
 
     exportSection.classList.remove("hidden");
-
-    /* Populate Hole Wizard with new model data */
     loadHoleManager();
 }
 
@@ -1667,12 +2037,16 @@ function onPointerUp(e) {
     raycaster.setFromCamera(mouse, camera);
 
     /* Handle Multi-select with Shift/Ctrl */
-    if (!mergedMesh) return;
-    const hits = raycaster.intersectObjects([mergedMesh]);
+    const pickTargets = [];
+    if (mergedMesh) pickTargets.push(mergedMesh);
+    if (threadMesh) pickTargets.push(threadMesh);
+    if (!pickTargets.length) return;
+    const hits = raycaster.intersectObjects(pickTargets);
     const isMulti = e.shiftKey || e.ctrlKey || e.metaKey;
 
     if (hits.length) {
-        const faceIdAttr = mergedMesh.geometry.getAttribute('faceId');
+        const hitMesh = hits[0].object;
+        const faceIdAttr = hitMesh.geometry.getAttribute('faceId');
         const hitFaceId = faceIdAttr.getX(hits[0].face.a);
         selectFace(hitFaceId, isMulti);
     } else {
@@ -1707,7 +2081,7 @@ function selectFace(faceId, isMulti = false) {
 
         /* Update UI with last selected face info */
         rpFaceId.textContent = selectedFaceIds.size > 1 ? `${selectedFaceIds.size} faces` : `#${faceId}`;
-        rpFaceType.textContent = "Planar";
+        rpFaceType.textContent = record.surfaceType || "Unknown";
         rpFaceArea.textContent = `${record.triCount} tris`;
         colorPicker.value = "#" + record.originalColor.getHexString();
 
@@ -1732,11 +2106,9 @@ function selectFace(faceId, isMulti = false) {
 }
 
 function deselectAll() {
-    if (mergedMesh) {
-        for (const faceId of selectedFaceIds) {
-            const record = faceRegistry.get(faceId);
-            if (record) setFaceVertexColor(faceId, record.originalColor);
-        }
+    for (const faceId of selectedFaceIds) {
+        const record = faceRegistry.get(faceId);
+        if (record) setFaceVertexColor(faceId, record.originalColor);
     }
     selectedFaceIds.clear();
     updateEdgeHighlight();
@@ -2037,7 +2409,7 @@ const holePalette = [
 
 function applyHoleMode() {
     isHoleModeActive = true;
-    if (!mergedMesh) return;
+    if (!mergedMesh && !threadMesh) return;
 
     /* 1. Identify Groups */
     const threadMap = {};
@@ -2101,7 +2473,7 @@ function applyHoleMode() {
 function removeHoleMode() {
     if (!isHoleModeActive) return;
     isHoleModeActive = false;
-    if (!mergedMesh) return;
+    if (!mergedMesh && !threadMesh) return;
 
     for (const [faceId, record] of faceRegistry) {
         const restoreColor = record.savedColor || record.originalColor || DEFAULT_COLOR;
@@ -2129,13 +2501,21 @@ async function deleteThreadGroup(threadKey, faceIds) {
         const d = await r.json();
         if (d.db_updated_count) clog(`Removed thread from ${d.db_updated_count} faces`, "ok");
 
-        /* Update local data and UI */
+        /* Update local data and rebuild to move faces between meshes */
         faceIds.forEach(fid => {
             const rec = faceRegistry.get(fid);
             if (rec) rec.thread = { type: 'None', size: 'None' };
         });
 
-        loadHoleManager(); // Refresh UI
+        if (lastFacesData) {
+            for (const fd of lastFacesData) {
+                const rec = faceRegistry.get(fd.id);
+                if (rec) fd.thread = rec.thread;
+            }
+            buildScene(lastFacesData, { fitCamera: false });
+        }
+
+        loadHoleManager();
     } catch (e) {
         clog("Failed to delete group: " + e, "err");
     }
