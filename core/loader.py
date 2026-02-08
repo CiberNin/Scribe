@@ -1,4 +1,9 @@
 
+import logging
+import time
+
+log = logging.getLogger("scribe")
+
 from OCP.STEPCAFControl import STEPCAFControl_Reader
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.XCAFApp import XCAFApp_Application
@@ -32,9 +37,13 @@ def load_step_xcaf(filepath: str, linear_deflection=0.1, angular_deflection=0.5)
     Read a STEP file into an XDE document, tessellate every face, and return
     per-face mesh data together with any existing colour/thread metadata.
     """
+    t_total = time.perf_counter()
+
     # ── Extract embedded metadata BEFORE OCC reads the file ──────────────
+    t0 = time.perf_counter()
     embedded_meta = extract_meta_from_step(filepath)
     embedded_face_meta = embedded_meta.get("face_meta", {})
+    log.info(f"[TIMER] extract_meta_from_step: {time.perf_counter()-t0:.3f}s")
 
     # Create XDE application + document
     xcaf_app = XCAFApp_Application.GetApplication_s()
@@ -46,12 +55,16 @@ def load_step_xcaf(filepath: str, linear_deflection=0.1, angular_deflection=0.5)
     reader.SetNameMode(True)
     reader.SetLayerMode(True)
 
+    t0 = time.perf_counter()
     status = reader.ReadFile(filepath)
     if status != IFSelect_RetDone:
         raise RuntimeError(f"Failed to read STEP file (status {status})")
+    log.info(f"[TIMER] ReadFile: {time.perf_counter()-t0:.3f}s")
 
+    t0 = time.perf_counter()
     if not reader.Transfer(doc):
         raise RuntimeError("Failed to transfer STEP data to XDE document")
+    log.info(f"[TIMER] Transfer: {time.perf_counter()-t0:.3f}s")
 
     shape_tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
     color_tool = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
@@ -71,8 +84,10 @@ def load_step_xcaf(filepath: str, linear_deflection=0.1, angular_deflection=0.5)
         shape_labels.append(lbl)
         builder.Add(compound, shape_tool.GetShape_s(lbl))
 
+    t0 = time.perf_counter()
     mesh = BRepMesh_IncrementalMesh(compound, linear_deflection, False, angular_deflection, True)
     mesh.Perform()
+    log.info(f"[TIMER] BRepMesh tessellation: {time.perf_counter()-t0:.3f}s")
 
     face_shapes = []
     face_labels = []
@@ -90,6 +105,7 @@ def load_step_xcaf(filepath: str, linear_deflection=0.1, angular_deflection=0.5)
             explorer.Next()
 
     # ── Compute geometry fingerprints for every face ────────────────────
+    t0 = time.perf_counter()
     face_hashes = []
     face_raws   = []
     for face in face_shapes:
@@ -101,13 +117,14 @@ def load_step_xcaf(filepath: str, linear_deflection=0.1, angular_deflection=0.5)
             h   = "unknown"
         face_hashes.append(h)
         face_raws.append(raw)
+    log.info(f"[TIMER] fingerprinting {len(face_shapes)} faces: {time.perf_counter()-t0:.3f}s")
 
     # ── Restore metadata: embedded STEP > SQLite DB (exact+fuzzy) > empty
     
     # 1. Embedded Metadata (Index-based - Legacy/Fragile)
     face_meta_by_idx = {int(k): v for k, v in embedded_face_meta.items()}
     if embedded_face_meta:
-        print(f"[META] Restored {len(embedded_face_meta)} faces from embedded index-based metadata")
+        log.info(f"[META] Restored {len(embedded_face_meta)} faces from embedded index-based metadata")
 
     # 2. Embedded Metadata (Hash-based - Robust)
     embedded_hash_meta = embedded_meta.get("face_meta_by_hash", {})
@@ -119,12 +136,14 @@ def load_step_xcaf(filepath: str, linear_deflection=0.1, angular_deflection=0.5)
                 # (unless index match exists? No, hash is safer if indices shifted)
                 face_meta_by_idx[idx] = embedded_hash_meta[h]
                 restored_count += 1
-        print(f"[META] Restored {restored_count} faces from embedded hash-based metadata")
+        log.info(f"[META] Restored {restored_count} faces from embedded hash-based metadata")
 
     # For any face WITHOUT embedded metadata, try SQLite lookup
     # (exact hash first, then fuzzy tolerance match)
+    t0 = time.perf_counter()
     db_results = lookup_faces_batch(face_hashes, face_raws)
-    print(f"[META] DB lookup: {len(db_results)} matches found for {len(face_hashes)} faces")
+    log.info(f"[TIMER] DB lookup: {time.perf_counter()-t0:.3f}s")
+    log.info(f"[META] DB lookup: {len(db_results)} matches found for {len(face_hashes)} faces")
     db_restored = 0
     for idx, h in enumerate(face_hashes):
         # DB lookup takes precedence over embedded metadata (local overrides file)
@@ -133,9 +152,9 @@ def load_step_xcaf(filepath: str, linear_deflection=0.1, angular_deflection=0.5)
             # in this workflow. So we overwrite.
             face_meta_by_idx[idx] = db_results[h]
             db_restored += 1
-            # print(f"[META] Face #{idx} restored from DB (hash={h[:8]}...): {db_results[h]}")
+            # log.info(f"[META] Face #{idx} restored from DB (hash={h[:8]}...): {db_results[h]}")
     if db_restored:
-        print(f"[META] Total {db_restored} faces restored from SQLite DB")
+        log.info(f"[META] Total {db_restored} faces restored from SQLite DB")
 
     # ── Store state ──────────────────────────────────────────────────────
     model.doc = doc
@@ -149,6 +168,7 @@ def load_step_xcaf(filepath: str, linear_deflection=0.1, angular_deflection=0.5)
     model.face_meta   = face_meta_by_idx
 
     # ── Tessellate + build response ──────────────────────────────────────
+    t0 = time.perf_counter()
     faces_data = []
     db_restored = 0
 
@@ -201,4 +221,6 @@ def load_step_xcaf(filepath: str, linear_deflection=0.1, angular_deflection=0.5)
             "face_hash": face_hashes[idx] if idx < len(face_hashes) else None,
         })
 
+    log.info(f"[TIMER] build response ({len(faces_data)} faces): {time.perf_counter()-t0:.3f}s")
+    log.info(f"[TIMER] TOTAL load_step_xcaf: {time.perf_counter()-t_total:.3f}s")
     return faces_data
