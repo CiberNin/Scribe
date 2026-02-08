@@ -358,6 +358,7 @@ vcDropdownAction('Lighting\u2026', () => {
 vcDropdownToggle('Grid', true, (on) => {
     vcGridOn = on;
     if (gridMesh) gridMesh.visible = on;
+    if (gridLineMesh) gridLineMesh.visible = on;
 });
 
 vcDropdownToggle('Threads', true, (on) => {
@@ -602,6 +603,22 @@ vcScene.add(zArrow);
     vcScene.add(gp);
 }
 
+/* — Ground cross-lines (visible from side views where shadow plane is edge-on) — */
+{
+    const r = 1.4; /* half of 2.8 shadow plane */
+    const gz = -1.2;
+    const verts = new Float32Array([
+        -r, 0, gz,   r, 0, gz,
+        0, -r, gz,   0, r, gz,
+    ]);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+    const line = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({
+        color: 0x282828, opacity: 0.30, transparent: true, depthWrite: false,
+    }));
+    vcScene.add(line);
+}
+
 /* — Outer edges of the overall cube — */
 const vcEdgeLines = new THREE.LineSegments(
     new THREE.EdgesGeometry(new THREE.BoxGeometry(2, 2, 2)),
@@ -717,6 +734,7 @@ const GRID_CONFIG = {
     zoomOutMinFraction: 0.2,    /* model is at least this fraction of viewport */
 };
 let gridMesh = null;
+let gridLineMesh = null;
 
 const GRID_VERT = /* glsl */`
 varying vec2 vWorldPos;
@@ -763,7 +781,7 @@ void main() {
         float halfW = lw * 0.5;
 
         vec2 fw = uFwidthWorld / sp;
-        vec2 coord = vWorldPos / sp;
+        vec2 coord = (vWorldPos - uCenter) / sp;
         vec2 d = abs(fract(coord - 0.5) - 0.5);
         vec2 cov = clamp(vec2(halfW + 0.5) - d / fw, 0.0, 1.0);
 
@@ -791,6 +809,7 @@ void main() {
 
 function createGridPlane(box3, center) {
     if (gridMesh) { scene.remove(gridMesh); gridMesh.geometry.dispose(); gridMesh.material.dispose(); gridMesh = null; }
+    if (gridLineMesh) { scene.remove(gridLineMesh); gridLineMesh.geometry.dispose(); gridLineMesh.material.dispose(); gridLineMesh = null; }
 
     const size = box3.getSize(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z);
@@ -835,6 +854,26 @@ function createGridPlane(box3, center) {
     gridMesh.renderOrder = -1;
     gridMesh.frustumCulled = false;
     scene.add(gridMesh);
+
+    /* Cross-lines at grid Z level — visible when grid is edge-on (side views) */
+    const r = fadeRadius;
+    const lineVerts = new Float32Array([
+        -r, 0, 0,   r, 0, 0,
+         0,-r, 0,   0, r, 0,
+    ]);
+    const lineGeo = new THREE.BufferGeometry();
+    lineGeo.setAttribute('position', new THREE.BufferAttribute(lineVerts, 3));
+    const [lr, lg, lb] = GRID_CONFIG.lineColor;
+    gridLineMesh = new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({
+        color: new THREE.Color(lr, lg, lb),
+        opacity: GRID_CONFIG.lineBaseAlpha,
+        transparent: true,
+        depthWrite: false,
+    }));
+    gridLineMesh.position.copy(gridMesh.position);
+    gridLineMesh.renderOrder = -1;
+    gridLineMesh.frustumCulled = false;
+    scene.add(gridLineMesh);
     clog("Grid plane created");
 }
 
@@ -1702,6 +1741,7 @@ function buildScene(faces, { fitCamera = true } = {}) {
     lastFacesData = faces;
 
     if (fitCamera && gridMesh) { scene.remove(gridMesh); gridMesh.geometry.dispose(); gridMesh.material.dispose(); gridMesh = null; }
+    if (fitCamera && gridLineMesh) { scene.remove(gridLineMesh); gridLineMesh.geometry.dispose(); gridLineMesh.material.dispose(); gridLineMesh = null; }
     if (faceGroup) { scene.remove(faceGroup); faceGroup.traverse(c => { if (c.geometry) c.geometry.dispose(); if (c.material) c.material.dispose(); }); }
     if (edgeGroup) { scene.remove(edgeGroup); edgeGroup.traverse(c => { if (c.geometry) c.geometry.dispose(); if (c.material) c.material.dispose(); }); }
     if (highlightEdgeMesh) { scene.remove(highlightEdgeMesh); highlightEdgeMesh.geometry.dispose(); highlightEdgeMesh.material.dispose(); }
