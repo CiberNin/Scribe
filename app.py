@@ -6,8 +6,10 @@ import logging
 import mimetypes
 import os
 import re
+import shutil
 import uuid
 import tempfile
+import zipfile
 
 # Fix Windows serving .js as text/plain
 mimetypes.add_type("application/javascript", ".js")
@@ -20,6 +22,7 @@ from core.state import model
 from core.loader import load_step_xcaf
 from core.utils import hex_to_quantity
 from core.exporter import export_step_xcaf
+from core.dxf_loader import load_dxf_as_step
 
 # ── OCP imports needed for routes ───────────────────────────────────────────
 from OCP.XCAFDoc import XCAFDoc_ColorSurf
@@ -54,6 +57,10 @@ werkzeug_logger = logging.getLogger('werkzeug')
 werkzeug_logger.addHandler(file_handler)
 werkzeug_logger.setLevel(logging.INFO)
 
+scribe_logger = logging.getLogger('scribe')
+scribe_logger.addHandler(file_handler)
+scribe_logger.setLevel(logging.INFO)
+
 app.logger.info("Flask server starting up")
 
 
@@ -70,6 +77,69 @@ def index():
     return render_template("index.html", boot_test=do_test, version=APP_VERSION)
 
 
+MAX_ZIP_UNCOMPRESSED = 500 * 1024 * 1024  # 500 MB
+MAX_ZIP_ENTRIES = 10_000
+
+STEP_EXTENSIONS = (".step", ".stp")
+DXF_EXTENSIONS = (".dxf",)
+IMPORTABLE_EXTENSIONS = STEP_EXTENSIONS + DXF_EXTENSIONS
+
+
+def _extract_cad_from_zip(zip_path):
+    """Safely extract the first STEP or DXF file from a ZIP archive.
+
+    Returns (extracted_path, tmp_dir, inner_filename).
+    Raises ValueError on any problem.
+    """
+    if not zipfile.is_zipfile(zip_path):
+        raise ValueError("Uploaded .zip is not a valid ZIP archive")
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        entries = zf.infolist()
+
+        if len(entries) > MAX_ZIP_ENTRIES:
+            raise ValueError(f"ZIP contains too many entries ({len(entries)})")
+
+        # Security: check total uncompressed size
+        total_size = sum(e.file_size for e in entries)
+        if total_size > MAX_ZIP_UNCOMPRESSED:
+            mb = total_size / (1024 * 1024)
+            raise ValueError(f"ZIP uncompressed size too large ({mb:.0f} MB)")
+
+        # Find first STEP or DXF file (skip path traversal / symlinks)
+        target_entry = None
+        for entry in entries:
+            if ".." in entry.filename or entry.filename.startswith("/"):
+                continue
+            if (entry.external_attr >> 16) & 0o170000 == 0o120000:
+                continue
+            if entry.filename.lower().endswith(IMPORTABLE_EXTENSIONS):
+                target_entry = entry
+                break
+
+        if target_entry is None:
+            raise ValueError("No .step, .stp, or .dxf file found in ZIP")
+
+        tmp_dir = tempfile.mkdtemp()
+        extracted = zf.extract(target_entry, tmp_dir)
+        return extracted, tmp_dir, target_entry.filename
+
+
+def _process_dxf(dxf_path, model_uuid, thickness_str=None):
+    """Convert DXF to STEP, load faces. Returns (faces, thickness_used)."""
+    thickness = None
+    if thickness_str:
+        try:
+            thickness = float(thickness_str)
+        except ValueError:
+            pass
+
+    step_path = os.path.join(app.config["UPLOAD_FOLDER"], f"{model_uuid}.step")
+    _, thickness_used = load_dxf_as_step(dxf_path, thickness, step_path)
+    faces = load_step_xcaf(step_path)
+    return faces, thickness_used
+
+
 @app.route("/upload", methods=["POST"])
 def upload():
     if "file" not in request.files:
@@ -80,27 +150,81 @@ def upload():
         return jsonify({"error": "No selected file"}), 400
 
     ext = os.path.splitext(f.filename)[1].lower()
-    if ext not in (".step", ".stp"):
-        return jsonify({"error": "Only .step / .stp files are supported"}), 400
+    if ext not in (*IMPORTABLE_EXTENSIONS, ".zip"):
+        return jsonify({"error": "Only .step, .stp, .dxf, and .zip files are supported"}), 400
 
-    save_name = f"{uuid.uuid4().hex}.step"
-    save_path = os.path.join(app.config["UPLOAD_FOLDER"], save_name)
-    f.save(save_path)
-    model.original_filename = os.path.splitext(f.filename)[0]
-    
-    # Store UUID based on filename
-    model.model_uuid = os.path.splitext(save_name)[0]
+    model.model_uuid = uuid.uuid4().hex
+    save_path = os.path.join(app.config["UPLOAD_FOLDER"], f"{model.model_uuid}.step")
+    tmp_dir = None
+    is_dxf = False
+    thickness_used = None
 
     try:
-        faces = load_step_xcaf(save_path)
+        if ext == ".zip":
+            zip_tmp = os.path.join(tempfile.gettempdir(), f"{uuid.uuid4().hex}.zip")
+            f.save(zip_tmp)
+            try:
+                extracted_path, tmp_dir, inner_name = _extract_cad_from_zip(zip_tmp)
+                inner_ext = os.path.splitext(inner_name)[1].lower()
+                model.original_filename = os.path.splitext(
+                    os.path.basename(inner_name)
+                )[0]
+
+                if inner_ext in DXF_EXTENSIONS:
+                    is_dxf = True
+                    # Persist the DXF for re-extrude
+                    dxf_path = os.path.join(
+                        app.config["UPLOAD_FOLDER"], f"{model.model_uuid}.dxf"
+                    )
+                    shutil.copy2(extracted_path, dxf_path)
+                    faces, thickness_used = _process_dxf(
+                        dxf_path, model.model_uuid,
+                        request.form.get("thickness"),
+                    )
+                else:
+                    shutil.copy2(extracted_path, save_path)
+                    faces = load_step_xcaf(save_path)
+            finally:
+                if os.path.exists(zip_tmp):
+                    os.remove(zip_tmp)
+
+        elif ext in DXF_EXTENSIONS:
+            is_dxf = True
+            dxf_path = os.path.join(
+                app.config["UPLOAD_FOLDER"], f"{model.model_uuid}.dxf"
+            )
+            f.save(dxf_path)
+            model.original_filename = os.path.splitext(f.filename)[0]
+            faces, thickness_used = _process_dxf(
+                dxf_path, model.model_uuid,
+                request.form.get("thickness"),
+            )
+
+        else:
+            f.save(save_path)
+            model.original_filename = os.path.splitext(f.filename)[0]
+            faces = load_step_xcaf(save_path)
+
+    except ValueError as e:
+        model.reset()
+        if os.path.exists(save_path):
+            os.remove(save_path)
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         app.logger.error(f"Upload failed: {e}", exc_info=True)
         model.reset()
-        if os.path.exists(save_path): os.remove(save_path)
+        if os.path.exists(save_path):
+            os.remove(save_path)
         return jsonify({"error": str(e)}), 500
+    finally:
+        if tmp_dir and os.path.exists(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    # Don't delete file - keep for persistence
-    return jsonify({"faces": faces, "uuid": model.model_uuid})
+    result = {"faces": faces, "uuid": model.model_uuid}
+    if is_dxf:
+        result["is_dxf"] = True
+        result["thickness"] = thickness_used
+    return jsonify(result)
 
 @app.route("/<uuid_str>")
 def view_model(uuid_str):
@@ -113,14 +237,51 @@ def get_model(uuid_str):
     path = os.path.join(app.config["UPLOAD_FOLDER"], f"{uuid_str}.step")
     if not os.path.exists(path):
         return jsonify({"error": "Model not found"}), 404
-        
+
+    dxf_path = os.path.join(app.config["UPLOAD_FOLDER"], f"{uuid_str}.dxf")
+    is_dxf = os.path.exists(dxf_path)
+
     try:
-        # Load the specific file into the global model object (single user limitation accepted)
         model.reset()
         model.model_uuid = uuid_str
         faces = load_step_xcaf(path)
-        return jsonify({"faces": faces, "uuid": uuid_str})
+        result = {"faces": faces, "uuid": uuid_str}
+        if is_dxf:
+            result["is_dxf"] = True
+        return jsonify(result)
     except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/re-extrude/<uuid_str>", methods=["POST"])
+def re_extrude(uuid_str):
+    """Re-extrude a DXF model with a new thickness."""
+    dxf_path = os.path.join(app.config["UPLOAD_FOLDER"], f"{uuid_str}.dxf")
+    if not os.path.exists(dxf_path):
+        return jsonify({"error": "Original DXF not found"}), 404
+
+    data = request.get_json()
+    thickness = data.get("thickness")
+    if thickness is None:
+        return jsonify({"error": "thickness is required"}), 400
+
+    try:
+        thickness = float(thickness)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid thickness value"}), 400
+
+    try:
+        faces, thickness_used = _process_dxf(dxf_path, uuid_str, str(thickness))
+        model.model_uuid = uuid_str
+        return jsonify({
+            "faces": faces,
+            "uuid": uuid_str,
+            "thickness": thickness_used,
+        })
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        app.logger.error(f"Re-extrude failed: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
 
 
