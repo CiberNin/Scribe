@@ -197,27 +197,27 @@ body {
     transform: rotate(90deg);
 }
 
-#viewer-container {
+#app-body {
+    display: flex;
     margin-left: var(--sidebar-w);
     margin-top: var(--toolbar-h);
     width: calc(100% - var(--sidebar-w));
     height: calc(100% - var(--toolbar-h));
+    transition: margin-left 0.3s ease, width 0.3s ease;
+}
+
+#sidebar.collapsed ~ #app-body {
+    margin-left: 36px;
+    width: calc(100% - 36px);
+}
+
+#viewer-container {
+    flex: 1;
     position: relative;
+    min-width: 0;
 }
 
 /* ── Right Panel ──────────────────────────────────── */
-#right-panel-container {
-    position: fixed;
-    top: var(--toolbar-h);
-    right: 0;
-    height: calc(100% - var(--toolbar-h));
-    z-index: 20;
-    display: flex;
-    flex-direction: row-reverse;
-    /* Tabs on right, panel to left */
-    pointer-events: none;
-    /* Let clicks pass through empty space */
-}
 
 #rp-tabs {
     width: 64px;
@@ -228,7 +228,7 @@ body {
     align-items: center;
     padding-top: 10px;
     gap: 6px;
-    pointer-events: auto;
+    flex-shrink: 0;
     box-shadow: -1px 0 4px rgba(0, 0, 0, 0.04);
 }
 
@@ -273,16 +273,17 @@ body {
 
 
 #right-panel {
-    position: relative;
-    /* layout within flex container */
+    position: fixed;
+    top: var(--toolbar-h);
+    right: 64px;
+    height: calc(100% - var(--toolbar-h));
     width: var(--rpanel-w);
-    height: 100%;
+    z-index: 20;
     background: #ffffff;
     border-left: 1px solid var(--border);
     padding: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    pointer-events: auto;
     display: flex;
     flex-direction: column;
     transition: width 0.3s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.2s ease;
@@ -294,8 +295,8 @@ body {
     opacity: 0;
     overflow: hidden;
     border-left: none;
-    /* Hide border when collapsed */
     padding: 0 !important;
+    pointer-events: none;
 }
 
 #right-panel:not(.hidden) {
@@ -791,6 +792,21 @@ label {
     color: var(--text-dim);
     font-style: italic;
     pointer-events: none;
+}
+
+/* ── ViewCube buttons (strip ALL browser/global chrome) ── */
+#viewer-container button {
+    appearance: none;
+    -webkit-appearance: none;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    outline: none;
+    padding: 0;
+    margin: 0;
+    font: inherit;
+    color: inherit;
 }
 
 /* ── XYZ Gizmo overlay ───────────────────────────── */

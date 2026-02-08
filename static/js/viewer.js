@@ -3,7 +3,7 @@
  * Top toolbar, console log, fading dot grid, pink selection, XYZ gizmo.
  */
 import * as THREE from "three";
-import { ArcballControls } from "three/addons/controls/ArcballControls.js";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 /* ── DOM refs ───────────────────────────────────── */
 const container = document.getElementById("viewer-container");
@@ -26,9 +26,7 @@ const colorPicker = document.getElementById("color-picker");
 const resetColorBtn = document.getElementById("reset-color-btn");
 const inpDatum = document.getElementById("inp-datum");
 
-/* Toolbar buttons */
-const tbEdges = document.getElementById("tb-edges");
-const tbFit = document.getElementById("tb-fit");
+/* Toolbar buttons (moved to ViewCube dropdown) */
 
 /* ══════════════════════════════════════════════════
    CONSOLE LOG
@@ -120,18 +118,18 @@ function onThreadTypeChange(val) {
     onThreadFieldChange();
 }
 function onThreadFieldChange() {
-    if (selectedMeshes.size === 0) return;
+    if (selectedFaceIds.size === 0) return;
 
-    // Use values from UI components (assumes all selected share these settings or are being overwritten)
     const ty = cbThreadType.getValue(), sz = cbThreadSize.getValue();
     const cl = cbThreadClass.getValue();
     const threadData = (ty && ty !== "None") ? { type: ty, size: sz, class: cl } : null;
 
     const updates = [];
-    selectedMeshes.forEach(m => {
-        m.userData.thread = threadData;
-        updates.push({ face_id: m.userData.faceId, thread: threadData });
-    });
+    for (const faceId of selectedFaceIds) {
+        const record = faceRegistry.get(faceId);
+        if (record) record.thread = threadData;
+        updates.push({ face_id: faceId, thread: threadData });
+    }
 
     fetch("/set_thread", {
         method: "POST",
@@ -163,16 +161,17 @@ async function loadToleranceOptions() {
     if (inpDatum) inpDatum.addEventListener("change", onTolFieldChange);
 }
 function onTolFieldChange() {
-    if (selectedMeshes.size === 0) return;
+    if (selectedFaceIds.size === 0) return;
     /* Sync to all selected */
     const type = cbTolType.getValue(), val = cbTolValue.getValue(), datum = inpDatum.value;
     const tol = (type && type !== "None") ? { type, value: val, datum } : null;
 
     const updates = [];
-    selectedMeshes.forEach(m => {
-        m.userData.tolerance = tol;
-        updates.push({ face_id: m.userData.faceId, tolerance: tol });
-    });
+    for (const faceId of selectedFaceIds) {
+        const record = faceRegistry.get(faceId);
+        if (record) record.tolerance = tol;
+        updates.push({ face_id: faceId, tolerance: tol });
+    }
 
     fetch("/set_tolerance", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -200,9 +199,12 @@ const aspect = container.clientWidth / container.clientHeight;
 const camera = new THREE.OrthographicCamera(
     -frustumSize * aspect / 2, frustumSize * aspect / 2,
     frustumSize / 2, -frustumSize / 2,
-    0.01, 100000
+    -100000, 100000
 );
-camera.position.set(50, 50, 100);
+/* Boot into home view: top-right-front corner (Z-up) */
+camera.position.set(1, 1, 1).normalize().multiplyScalar(200);
+camera.up.set(0, 0, 1);
+camera.lookAt(0, 0, 0);
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(window.devicePixelRatio);
@@ -210,14 +212,388 @@ renderer.shadowMap.enabled = false;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 container.appendChild(renderer.domElement);
 
-const controls = new ArcballControls(camera, renderer.domElement, scene);
+const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
-controls.dampingFactor = 8;
-controls.enableZoom = true; /* Enable built-in zoom */
+controls.dampingFactor = 0.12;
+controls.enableZoom = true;
 controls.enablePan = true;
-controls.setGizmosVisible(false); /* Hide default Arcball gizmo if preferred, or true to show */
+controls.enableRotate = true;
 
-/* Custom zoom handler removed to fix glitchy behavior */
+/* ── ViewCube ─────────────────────────────────────── */
+const VC_SIZE = 120;            /* viewport px (CSS) */
+const VC_PAD  = 4;              /* padding from top-right corner */
+const VC_ANIM_DURATION = 400;   /* ms for smooth camera snap */
+
+const vcScene = new THREE.Scene();
+/* Separate renderer + CSS-positioned canvas for the ViewCube */
+const vcRenderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+vcRenderer.setPixelRatio(window.devicePixelRatio);
+vcRenderer.setSize(VC_SIZE, VC_SIZE);
+vcRenderer.outputColorSpace = THREE.SRGBColorSpace;
+
+/* ViewCube wrapper: cube canvas + surrounding control buttons */
+const VC_BTN = 22;  /* button hit-area size px */
+const vcDiv = document.createElement('div');
+vcDiv.style.cssText = `position:absolute;top:${VC_PAD}px;right:${VC_PAD}px;`
+    + `width:${VC_SIZE}px;height:${VC_SIZE}px;pointer-events:none;overflow:visible;`;
+container.appendChild(vcDiv);
+
+/* Cube canvas area */
+const vcCanvasWrap = document.createElement('div');
+vcCanvasWrap.style.cssText = `position:absolute;top:0;left:0;width:${VC_SIZE}px;height:${VC_SIZE}px;pointer-events:auto;`;
+vcCanvasWrap.appendChild(vcRenderer.domElement);
+vcDiv.appendChild(vcCanvasWrap);
+
+/* Shared button style — transparent container, shadow on icon for contrast */
+const VC_BTN_CSS = `width:${VC_BTN}px;height:${VC_BTN}px;border:none;border-radius:0;`
+    + `background:transparent;color:#52525b;cursor:pointer;pointer-events:auto;`
+    + `display:flex;align-items:center;justify-content:center;padding:0;z-index:2;`
+    + `transition:color 0.15s;`;
+const VC_ICON_SHADOW = 'filter:drop-shadow(0 1px 2px rgba(0,0,0,0.35))';
+
+/* Home button (top-left of cube) — chunky filled house */
+const vcHomeBtn = document.createElement('button');
+vcHomeBtn.title = 'Home View';
+vcHomeBtn.style.cssText = `position:absolute;top:2px;left:2px;` + VC_BTN_CSS;
+vcHomeBtn.innerHTML = `<svg width="16" height="16" viewBox="0 0 20 20" style="${VC_ICON_SHADOW}"><path d="M10 0.5L0.5 8.5H4V18.5H8V12.5H12V18.5H16V8.5H19.5Z" fill="currentColor"/></svg>`;
+vcDiv.appendChild(vcHomeBtn);
+
+/* Widdershins (CCW) roll button — chunky curved-up arrow, slight rightward bow */
+const vcWiddershinsBtn = document.createElement('button');
+vcWiddershinsBtn.title = 'Roll Widdershins';
+vcWiddershinsBtn.style.cssText = `position:absolute;left:2px;top:${Math.round(VC_SIZE / 2 - VC_BTN - 1)}px;` + VC_BTN_CSS;
+vcWiddershinsBtn.innerHTML = `<svg width="16" height="16" viewBox="0 0 20 20" style="${VC_ICON_SHADOW}"><path d="M10 0L4 7H7Q7.5 11 6 15H10Q11 11 10.5 7H14Z" fill="currentColor"/></svg>`;
+vcDiv.appendChild(vcWiddershinsBtn);
+
+/* Clockwise roll button — chunky curved-down arrow, slight rightward bow */
+const vcClockwiseBtn = document.createElement('button');
+vcClockwiseBtn.title = 'Roll Clockwise';
+vcClockwiseBtn.style.cssText = `position:absolute;left:2px;top:${Math.round(VC_SIZE / 2 + 1)}px;` + VC_BTN_CSS;
+vcClockwiseBtn.innerHTML = `<svg width="16" height="16" viewBox="0 0 20 20" style="${VC_ICON_SHADOW}"><path d="M10 20L4 13H7Q7.5 9 6 5H10Q11 9 10.5 13H14Z" fill="currentColor"/></svg>`;
+vcDiv.appendChild(vcClockwiseBtn);
+
+/* Dropdown menu button (bottom-right of cube) — chunky filled chevron */
+const vcMenuBtn = document.createElement('button');
+vcMenuBtn.title = 'Display Settings';
+vcMenuBtn.style.cssText = `position:absolute;right:2px;top:${VC_SIZE - 2 * VC_BTN}px;` + VC_BTN_CSS;
+vcMenuBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 20 20" style="${VC_ICON_SHADOW}"><path d="M2 5L10 15L18 5Z" fill="currentColor"/></svg>`;
+vcDiv.appendChild(vcMenuBtn);
+
+/* Dropdown panel */
+const vcDropdown = document.createElement('div');
+vcDropdown.style.cssText = `position:absolute;right:0;top:${VC_SIZE - 2 * VC_BTN + VC_BTN + 4}px;`
+    + `background:rgba(255,255,255,0.95);border-radius:6px;padding:4px 0;`
+    + `box-shadow:0 4px 12px rgba(0,0,0,0.18);pointer-events:auto;`
+    + `min-width:120px;display:none;z-index:10;`;
+vcDiv.appendChild(vcDropdown);
+
+/* Dropdown toggle state */
+let vcEdgesOn = true;
+let vcGridOn = true;
+
+function vcDropdownToggle(label, defaultOn, onChange) {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 12px;cursor:pointer;'
+        + 'font:500 12px "Segoe UI",system-ui,sans-serif;color:#374151;white-space:nowrap;';
+    const check = document.createElement('span');
+    check.textContent = defaultOn ? '\u2713' : '';
+    check.style.cssText = 'width:14px;font-size:13px;color:#3b82f6;text-align:center;';
+    const txt = document.createElement('span');
+    txt.textContent = label;
+    row.appendChild(check);
+    row.appendChild(txt);
+    let on = defaultOn;
+    row.addEventListener('click', () => {
+        on = !on;
+        check.textContent = on ? '\u2713' : '';
+        onChange(on);
+    });
+    row.addEventListener('mouseenter', () => row.style.background = '#f3f4f6');
+    row.addEventListener('mouseleave', () => row.style.background = '');
+    vcDropdown.appendChild(row);
+    return { getState: () => on };
+}
+
+function vcDropdownAction(label, onClick) {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 12px;cursor:pointer;'
+        + 'font:500 12px "Segoe UI",system-ui,sans-serif;color:#374151;white-space:nowrap;';
+    const icon = document.createElement('span');
+    icon.textContent = '\u2699';
+    icon.style.cssText = 'width:14px;font-size:13px;color:#6b7280;text-align:center;';
+    const txt = document.createElement('span');
+    txt.textContent = label;
+    row.appendChild(icon);
+    row.appendChild(txt);
+    row.addEventListener('click', () => { onClick(); vcDropdown.style.display = 'none'; });
+    row.addEventListener('mouseenter', () => row.style.background = '#f3f4f6');
+    row.addEventListener('mouseleave', () => row.style.background = '');
+    vcDropdown.appendChild(row);
+}
+
+vcDropdownToggle('Edges', true, (on) => {
+    vcEdgesOn = on;
+    if (edgeGroup) edgeGroup.visible = on;
+    if (vcEdgeLines) vcEdgeLines.visible = on;
+});
+
+vcDropdownAction('Lighting\u2026', () => {
+    const lm = document.getElementById('lighting-modal');
+    if (lm) lm.classList.toggle('hidden');
+});
+
+vcDropdownToggle('Grid', true, (on) => {
+    vcGridOn = on;
+    if (gridMesh) gridMesh.visible = on;
+});
+
+/* Toggle dropdown on menu button click */
+vcMenuBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    vcDropdown.style.display = vcDropdown.style.display === 'none' ? 'block' : 'none';
+});
+/* Close dropdown on click outside */
+document.addEventListener('click', () => { vcDropdown.style.display = 'none'; });
+vcDropdown.addEventListener('click', (e) => e.stopPropagation());
+
+/* Hover styles — darken icon color only */
+[vcHomeBtn, vcWiddershinsBtn, vcClockwiseBtn, vcMenuBtn].forEach(btn => {
+    btn.addEventListener('mouseenter', () => btn.style.color = '#1f2937');
+    btn.addEventListener('mouseleave', () => btn.style.color = '#6b7280');
+});
+
+const vcFrustum = 2.5;
+const vcCamera = new THREE.OrthographicCamera(
+    -vcFrustum, vcFrustum, vcFrustum, -vcFrustum, 0.1, 100);
+
+/* Soft lighting for the cube */
+vcScene.add(new THREE.AmbientLight(0xffffff, 0.7));
+const _vcLight = new THREE.DirectionalLight(0xffffff, 0.8);
+_vcLight.position.set(3, 5, 4);
+vcScene.add(_vcLight);
+
+/* Face-label decal texture (transparent background, text only) */
+function createFaceDecal(text) {
+    const S = 256;
+    const c = document.createElement('canvas');
+    c.width = c.height = S;
+    const ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, S, S);
+    ctx.fillStyle = '#52525b';
+    const px = text === 'BOTTOM' ? 52 : 56;
+    ctx.font = `900 ${px}px "Segoe UI", system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, S / 2, S / 2);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = false;
+    tex.minFilter = THREE.LinearFilter;
+    return tex;
+}
+
+/*
+ * 26-piece ViewCube: 6 faces + 12 edges + 8 corners
+ * Cube is 2×2×2 centered at origin. Each edge divided into 4 segments (0.5 each).
+ * Slicing planes at ±0.5 on each axis.
+ *   Face piece:   center 2×2 of each face → 1.0×1.0×0.5 slab
+ *   Edge piece:   2 middle cells merged   → 1.0×0.5×0.5 strip
+ *   Corner piece: single outer cell       → 0.5×0.5×0.5 cube
+ */
+const VC_BASE_COLOR = 0xe4e4e7;
+const VC_HOVER_EMISSIVE = 0x5599dd;
+const vcPieces = [];  /* { mesh, dir, type, mats[] } */
+
+function vcMakeMat() {
+    return new THREE.MeshLambertMaterial({ color: VC_BASE_COLOR });
+}
+
+/* — 6 Face pieces — */
+const vcFaceConfigs = [
+    { axis: 'x', sign: +1, label: 'RIGHT' },
+    { axis: 'x', sign: -1, label: 'LEFT' },
+    { axis: 'y', sign: +1, label: 'FRONT' },
+    { axis: 'y', sign: -1, label: 'BACK' },
+    { axis: 'z', sign: +1, label: 'TOP' },
+    { axis: 'z', sign: -1, label: 'BOTTOM' },
+];
+/*
+ * 5×5×5 grid: ratio 1:3:1 per edge (segment = 0.4)
+ *   Face piece:  3×3 center → 1.2×1.2×0.4 slab
+ *   Edge piece:  3×1 strip  → 1.2×0.4×0.4
+ *   Corner:      1×1×1      → 0.4×0.4×0.4
+ */
+for (const fc of vcFaceConfigs) {
+    const sx = fc.axis === 'x' ? 0.4 : 1.2;
+    const sy = fc.axis === 'y' ? 0.4 : 1.2;
+    const sz = fc.axis === 'z' ? 0.4 : 1.2;
+    const cx = fc.axis === 'x' ? 0.8 * fc.sign : 0;
+    const cy = fc.axis === 'y' ? 0.8 * fc.sign : 0;
+    const cz = fc.axis === 'z' ? 0.8 * fc.sign : 0;
+    const mat = vcMakeMat();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), mat);
+    mesh.position.set(cx, cy, cz);
+    vcScene.add(mesh);
+    const dir = new THREE.Vector3(
+        fc.axis === 'x' ? fc.sign : 0,
+        fc.axis === 'y' ? fc.sign : (fc.axis === 'z' ? (fc.sign > 0 ? -0.001 : 0.001) : 0),
+        fc.axis === 'z' ? fc.sign : 0).normalize();
+    vcPieces.push({ mesh, dir, type: 'face', mats: [mat] });
+}
+
+/* — Face label decals (text spanning full 2×2 face) — */
+for (const fc of vcFaceConfigs) {
+    const normal = new THREE.Vector3(
+        fc.axis === 'x' ? fc.sign : 0,
+        fc.axis === 'y' ? fc.sign : 0,
+        fc.axis === 'z' ? fc.sign : 0);
+    const decal = new THREE.Mesh(
+        new THREE.PlaneGeometry(2, 2),
+        new THREE.MeshBasicMaterial({
+            map: createFaceDecal(fc.label),
+            transparent: true, depthTest: true, depthWrite: false,
+        })
+    );
+    decal.position.copy(normal.clone().multiplyScalar(1.005));
+    if (fc.axis === 'z') decal.up.set(0, -fc.sign, 0);
+    else decal.up.set(0, 0, 1);
+    decal.lookAt(normal.clone().multiplyScalar(2));
+    vcScene.add(decal);
+}
+
+/* — 12 Edge pieces — */
+const vcEdgeConfigs = [
+    /* along X */ { al: 'x', a: +1, b: +1 }, { al: 'x', a: +1, b: -1 },
+                  { al: 'x', a: -1, b: +1 }, { al: 'x', a: -1, b: -1 },
+    /* along Y */ { al: 'y', a: +1, b: +1 }, { al: 'y', a: +1, b: -1 },
+                  { al: 'y', a: -1, b: +1 }, { al: 'y', a: -1, b: -1 },
+    /* along Z */ { al: 'z', a: +1, b: +1 }, { al: 'z', a: +1, b: -1 },
+                  { al: 'z', a: -1, b: +1 }, { al: 'z', a: -1, b: -1 },
+];
+for (const ec of vcEdgeConfigs) {
+    let sx, sy, sz, cx, cy, cz, dx, dy, dz;
+    if (ec.al === 'x') { sx=1.2; sy=.4; sz=.4; cx=0; cy=.8*ec.a; cz=.8*ec.b; dx=0; dy=ec.a; dz=ec.b; }
+    if (ec.al === 'y') { sx=.4; sy=1.2; sz=.4; cx=.8*ec.a; cy=0; cz=.8*ec.b; dx=ec.a; dy=0; dz=ec.b; }
+    if (ec.al === 'z') { sx=.4; sy=.4; sz=1.2; cx=.8*ec.a; cy=.8*ec.b; cz=0; dx=ec.a; dy=ec.b; dz=0; }
+    const mat = vcMakeMat();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), mat);
+    mesh.position.set(cx, cy, cz);
+    vcScene.add(mesh);
+    vcPieces.push({ mesh, dir: new THREE.Vector3(dx, dy, dz).normalize(), type: 'edge', mats: [mat] });
+}
+
+/* — 8 Corner pieces — */
+for (let xi = -1; xi <= 1; xi += 2)
+for (let yi = -1; yi <= 1; yi += 2)
+for (let zi = -1; zi <= 1; zi += 2) {
+    const mat = vcMakeMat();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(.4, .4, .4), mat);
+    mesh.position.set(.8 * xi, .8 * yi, .8 * zi);
+    vcScene.add(mesh);
+    vcPieces.push({ mesh, dir: new THREE.Vector3(xi, yi, zi).normalize(), type: 'corner', mats: [mat] });
+}
+
+/* Collect all meshes for raycasting */
+const vcMeshes = vcPieces.map(p => p.mesh);
+
+/* — Axis arrows (cylinders + cones + labels) from (−1,−1,−1) corner — */
+function vcAxisLabel(text, color) {
+    const S = 64;
+    const c = document.createElement('canvas');
+    c.width = c.height = S;
+    const ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, S, S);
+    ctx.fillStyle = '#' + new THREE.Color(color).getHexString();
+    ctx.font = '900 48px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, S / 2, S / 2);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = false;
+    tex.minFilter = THREE.LinearFilter;
+    return tex;
+}
+function vcAxisArrow(dir, length, color, label) {
+    const g = new THREE.Group();
+    const shaftLen = length - 0.15;
+    const shaftR = 0.04;
+    const coneR = 0.09;
+    const coneH = 0.22;
+    const shaft = new THREE.Mesh(
+        new THREE.CylinderGeometry(shaftR, shaftR, shaftLen, 8),
+        new THREE.MeshBasicMaterial({ color }));
+    shaft.position.set(0, shaftLen / 2, 0);
+    g.add(shaft);
+    const cone = new THREE.Mesh(
+        new THREE.ConeGeometry(coneR, coneH, 8),
+        new THREE.MeshBasicMaterial({ color }));
+    cone.position.set(0, shaftLen + coneH / 2, 0);
+    g.add(cone);
+    const sprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+            map: vcAxisLabel(label, color),
+            transparent: true, depthTest: false }));
+    sprite.position.set(0, shaftLen + coneH + 0.24, 0);
+    sprite.scale.set(0.45, 0.45, 1);
+    g.add(sprite);
+    g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+    return g;
+}
+const vcCorner = new THREE.Vector3(-1, -1, -1);
+const vcAxisLen = 2.4;
+const xArrow = vcAxisArrow(new THREE.Vector3(1, 0, 0), vcAxisLen, 0xef4444, 'X');
+xArrow.position.copy(vcCorner);
+vcScene.add(xArrow);
+const yArrow = vcAxisArrow(new THREE.Vector3(0, 1, 0), vcAxisLen, 0x22c55e, 'Y');
+yArrow.position.copy(vcCorner);
+vcScene.add(yArrow);
+const zArrow = vcAxisArrow(new THREE.Vector3(0, 0, 1), vcAxisLen, 0x3b82f6, 'Z');
+zArrow.position.copy(vcCorner);
+vcScene.add(zArrow);
+
+/* — Ground plane shadow below cube (rectangular gradient) — */
+{
+    const S = 256;
+    const c = document.createElement('canvas');
+    c.width = c.height = S;
+    const ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, S, S);
+    const imgData = ctx.getImageData(0, 0, S, S);
+    const d = imgData.data;
+    const half = S / 2;
+    const fadeStart = 0.8; // inner 4/5 solid, outer 1/5 fades
+    for (let y = 0; y < S; y++) {
+        for (let x = 0; x < S; x++) {
+            const cheb = Math.max(Math.abs(x - half) / half, Math.abs(y - half) / half);
+            const alpha = cheb <= fadeStart ? 0.30
+                : 0.30 * (1 - (cheb - fadeStart) / (1 - fadeStart));
+            const i = (y * S + x) * 4;
+            d[i] = 40; d[i+1] = 40; d[i+2] = 40;
+            d[i+3] = Math.round(alpha * 255);
+        }
+    }
+    ctx.putImageData(imgData, 0, 0);
+    const gpTex = new THREE.CanvasTexture(c);
+    gpTex.generateMipmaps = false;
+    gpTex.minFilter = THREE.LinearFilter;
+    const gp = new THREE.Mesh(
+        new THREE.PlaneGeometry(2.8, 2.8),
+        new THREE.MeshBasicMaterial({ map: gpTex, transparent: true, side: THREE.DoubleSide, depthWrite: false }));
+    gp.position.set(0, 0, -1.2);
+    vcScene.add(gp);
+}
+
+/* — Outer edges of the overall cube — */
+const vcEdgeLines = new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(2, 2, 2)),
+    new THREE.LineBasicMaterial({ color: 0x37474f, opacity: 0.25, transparent: true }));
+vcScene.add(vcEdgeLines);
+
+/* ViewCube interaction state */
+const vcRaycaster = new THREE.Raycaster();
+const vcMouse = new THREE.Vector2();
+let vcHoveredPiece = null;
 
 /* ── 3-Point Lighting ────────────────────────────── */
 const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
@@ -272,11 +648,22 @@ function setLightingMode(mode) {
 
 /* ── State ──────────────────────────────────────── */
 const DEFAULT_COLOR = new THREE.Color(0x90a4ae); /* Neutral gray for default faces */
-const SELECT_EMISSIVE = new THREE.Color(0xec4899);
-let faceMeshes = [], faceGroup = null, selectedMeshes = new Set(); /* Multi-select support */
-let edgeGroup = null;   /* separate group so we can toggle */
+const SELECT_TINT = new THREE.Color(0xd8e0f0); /* Slightly bluish white for selection */
+const SELECT_EDGE_COLOR = new THREE.Color(0x2196f3); /* Blue highlight for selected-face edges */
+const faceRegistry = new Map(); /* faceId → { vertStart, vertCount, originalColor, thread, tolerance, ... } */
+const selectedFaceIds = new Set(); /* selected face IDs (integers) */
+let mergedMesh = null; /* single merged THREE.Mesh */
+let mergedEdgeMesh = null; /* merged edge LineSegments (position source for highlight) */
+let highlightEdgeMesh = null; /* overlay LineSegments for selected-face edges */
+let faceGroup = null, edgeGroup = null;
 let colorSyncTimer = null, pendingSyncFaceId = null, pendingSyncHex = null, activeSyncPromise = null;
 let modelUuid = null;   /* UUID for current model */
+let isDxfModel = false;
+let currentThickness = null;
+const dxfThicknessSection = document.getElementById("dxf-thickness-section");
+const dxfThicknessInput   = document.getElementById("dxf-thickness");
+const dxfCurrentLabel     = document.getElementById("dxf-current-thickness");
+const dxfUpdateBtn        = document.getElementById("dxf-update-btn");
 let selectionClock = null; /* for pulsing selection */
 let isColorPickerActive = false; /* disable selection glow during color pick */
 
@@ -287,63 +674,233 @@ let isHeatMapActive = false;
 let heatMapVisibility = {}; /* { "Linear 0.005": true/false } */
 let heatMapColorOverrides = {}; /* { "Linear 0.005": "#ff0000" } */
 let modelCentroid = new THREE.Vector3();
+let modelMaxDim = 100; /* updated by fitCameraToGroup, used for zoom clamp */
+
+/* ══════════════════════════════════════════════════
+   GRID PLANE
+   ══════════════════════════════════════════════════ */
+const GRID_CONFIG = {
+    baseUnit: 1.0,              /* 1 mm — change to rescale all spacings */
+    levels: [10000, 1000, 100, 10], /* spacings in baseUnit: 10 m, 1 m, 10 cm, 1 cm */
+    lineColor: [0.0, 0.0, 0.0],
+    lineBaseAlpha: 0.5,
+    lineAlphaStep: -0.05,
+    lineWidthPx: 1.0,          /* finest-level line width in device pixels */
+    lineWidthStep: 0.3,        /* extra px per level toward coarsest */
+    diskFillColor: [0.82, 0.84, 0.88], /* bluish-gray disk fill */
+    diskFillAlpha: 0.40,        /* 40% opacity fill under grid */
+    diskDiameterScale: 4.0,     /* disk diameter = scale × model maxDim */
+    fadeEndScale: 1.50,         /* fade-out ends at scale × diskRadius */
+    fadeInPixels: 190,          /* cell fully visible above this px count (slow ramp) */
+    fadeOutPixels: 10,          /* cell fully invisible below this */
+    zoomOutMinFraction: 0.2,    /* model is at least this fraction of viewport */
+};
+let gridMesh = null;
+
+const GRID_VERT = /* glsl */`
+varying vec2 vWorldPos;
+void main() {
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xy;
+    gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+
+const GRID_FRAG = /* glsl */`
+precision highp float;
+varying vec2 vWorldPos;
+
+uniform float uSpacings[8];
+uniform int   uLevelCount;
+uniform float uBaseAlpha;
+uniform float uAlphaStep;
+uniform vec2  uFwidthWorld;
+uniform float uLineWidthPx;
+uniform float uLineWidthStep;
+uniform float uFadeInPx;
+uniform float uFadeOutPx;
+uniform vec2  uCenter;
+uniform float uDiskRadius;
+uniform float uFadeRadius;
+uniform vec3  uLineColor;
+uniform vec3  uDiskFillColor;
+uniform float uDiskFillAlpha;
+
+void main() {
+    float dist = length(vWorldPos - uCenter);
+    float diskA = 1.0 - smoothstep(uDiskRadius, uFadeRadius, dist);
+    if (diskA < 0.001) discard;
+
+    float gridA = 0.0;
+
+    for (int i = 0; i < 8; i++) {
+        if (i >= uLevelCount) break;
+        float sp = uSpacings[i];
+        float la = max(uBaseAlpha + uAlphaStep * float(i), 0.05);
+
+        /* Coarser levels get slightly thicker lines */
+        float lw = uLineWidthPx + uLineWidthStep * float(uLevelCount - 1 - i);
+        float halfW = lw * 0.5;
+
+        vec2 fw = uFwidthWorld / sp;
+        vec2 coord = vWorldPos / sp;
+        vec2 d = abs(fract(coord - 0.5) - 0.5);
+        vec2 cov = clamp(vec2(halfW + 0.5) - d / fw, 0.0, 1.0);
+
+        /* Per-axis fade: suppress coverage from axes where pixels span
+           many cells (foreshortened → solid wash).  Only axes where
+           grid cells are individually resolved contribute lines. */
+        vec2 axisCellPx = 1.0 / max(fw, vec2(0.0001));
+        vec2 axisT = clamp((axisCellPx - uFadeOutPx)
+                         / max(uFadeInPx - uFadeOutPx, 1.0), 0.0, 1.0);
+        vec2 axisZf = sqrt(axisT);
+        float g = max(cov.x * axisZf.x, cov.y * axisZf.y);
+
+        gridA = max(gridA, g * la);
+    }
+
+    /* Composite: grid lines over disk fill */
+    float fillA = uDiskFillAlpha;
+    float outA = gridA + fillA * (1.0 - gridA);
+    vec3 outRGB = (uLineColor * gridA + uDiskFillColor * fillA * (1.0 - gridA))
+                  / max(outA, 0.001);
+    outA *= diskA;
+    if (outA < 0.001) discard;
+    gl_FragColor = vec4(outRGB, outA);
+}`;
+
+function createGridPlane(box3, center) {
+    if (gridMesh) { scene.remove(gridMesh); gridMesh.geometry.dispose(); gridMesh.material.dispose(); gridMesh = null; }
+
+    const size = box3.getSize(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z);
+    const diskRadius = maxDim * GRID_CONFIG.diskDiameterScale * 0.5;
+    const fadeRadius = diskRadius * GRID_CONFIG.fadeEndScale;
+
+    const spacings = new Float32Array(8);
+    GRID_CONFIG.levels.forEach((s, i) => { spacings[i] = s * GRID_CONFIG.baseUnit; });
+
+    const mat = new THREE.ShaderMaterial({
+        vertexShader: GRID_VERT,
+        fragmentShader: GRID_FRAG,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        uniforms: {
+            uSpacings:       { value: spacings },
+            uLevelCount:     { value: GRID_CONFIG.levels.length },
+            uBaseAlpha:      { value: GRID_CONFIG.lineBaseAlpha },
+            uAlphaStep:      { value: GRID_CONFIG.lineAlphaStep },
+            uFwidthWorld:    { value: new THREE.Vector2(0.1, 0.1) },
+            uLineWidthPx:    { value: GRID_CONFIG.lineWidthPx },
+            uLineWidthStep:  { value: GRID_CONFIG.lineWidthStep },
+            uFadeInPx:       { value: GRID_CONFIG.fadeInPixels },
+            uFadeOutPx:      { value: GRID_CONFIG.fadeOutPixels },
+            uCenter:         { value: new THREE.Vector2(center.x, center.y) },
+            uDiskRadius:     { value: diskRadius },
+            uFadeRadius:     { value: fadeRadius },
+            uLineColor:      { value: new THREE.Vector3(...GRID_CONFIG.lineColor) },
+            uDiskFillColor:  { value: new THREE.Vector3(...GRID_CONFIG.diskFillColor) },
+            uDiskFillAlpha:  { value: GRID_CONFIG.diskFillAlpha },
+        },
+    });
+
+    /* Geometry must extend far beyond the fade circle so that at extreme
+       viewing angles the polygon edge never enters the viewport.  The shader
+       discards everything past fadeRadius, so the extra area is free. */
+    const geoSize = fadeRadius * 20;
+    const geo = new THREE.PlaneGeometry(geoSize, geoSize, 1, 1);
+    gridMesh = new THREE.Mesh(geo, mat);
+    gridMesh.position.set(center.x, center.y, box3.min.z - 0.01);
+    gridMesh.renderOrder = -1;
+    gridMesh.frustumCulled = false;
+    scene.add(gridMesh);
+    clog("Grid plane created");
+}
+
+/* Default grid before any model loads (100mm cube at origin) */
+createGridPlane(
+    new THREE.Box3(new THREE.Vector3(-50, -50, -50), new THREE.Vector3(50, 50, 50)),
+    new THREE.Vector3(0, 0, 0)
+);
+
+/* ══════════════════════════════════════════════════
+   VERTEX COLOR HELPER
+   ══════════════════════════════════════════════════ */
+function setFaceVertexColor(faceId, color) {
+    if (!mergedMesh) return;
+    const record = faceRegistry.get(faceId);
+    if (!record) return;
+    const colorAttr = mergedMesh.geometry.getAttribute('color');
+    for (let i = 0; i < record.vertCount; i++) {
+        colorAttr.setXYZ(record.vertStart + i, color.r, color.g, color.b);
+    }
+    colorAttr.needsUpdate = true;
+}
+
+function updateEdgeHighlight() {
+    if (!mergedEdgeMesh || !highlightEdgeMesh) return;
+    if (selectedFaceIds.size === 0) {
+        highlightEdgeMesh.geometry.setDrawRange(0, 0);
+        return;
+    }
+    const srcPos = mergedEdgeMesh.geometry.getAttribute('position').array;
+    const dstPos = highlightEdgeMesh.geometry.getAttribute('position');
+    let offset = 0;
+    for (const faceId of selectedFaceIds) {
+        const record = faceRegistry.get(faceId);
+        if (!record || !record.edgeVertCount) continue;
+        const srcStart = record.edgeVertStart * 3;
+        dstPos.array.set(srcPos.subarray(srcStart, srcStart + record.edgeVertCount * 3), offset * 3);
+        offset += record.edgeVertCount;
+    }
+    dstPos.needsUpdate = true;
+    highlightEdgeMesh.geometry.setDrawRange(0, offset);
+}
 
 /* ══════════════════════════════════════════════════
    HEAT MAP LOGIC
    ══════════════════════════════════════════════════ */
 function applyHeatMap() {
-    if (!isHeatMapActive) return;
+    if (!isHeatMapActive || !mergedMesh) return;
 
-    faceMeshes.forEach(mesh => {
+    for (const [faceId, record] of faceRegistry) {
         /* Save original color before heat map overwrites it */
-        if (!mesh.userData.savedColor) {
-            mesh.userData.savedColor = mesh.material.color.clone();
+        if (!record.savedColor) {
+            record.savedColor = record.originalColor.clone();
         }
 
-        const tol = mesh.userData.tolerance;
+        const tol = record.tolerance;
         if (tol && tol.type && tol.type !== 'None') {
             const key = `${tol.type} ${tol.value || ''}`;
 
             if (heatMapVisibility[key] === false) {
-                mesh.material.color.setHex(0xf0f0f0); /* Ghosted */
-                mesh.material.transparent = true;
-                mesh.material.opacity = 0.3;
+                setFaceVertexColor(faceId, new THREE.Color(0xf0f0f0)); /* Ghosted */
             } else {
-                mesh.material.transparent = false;
-                mesh.material.opacity = 1.0;
-
                 /* Determine color based on value (Tight vs Loose) */
-                /* Simple heuristic: if value < 0.005 it's tight, else loose/medium */
-                /* TODO: Use the sliders for this logic */
                 let isTight = false;
                 if (tol.value) {
                     const v = parseFloat(tol.value);
                     if (!isNaN(v) && v <= 0.005) isTight = true;
                 }
                 const defColor = isTight ? hmColorTight : hmColorLoose;
-                mesh.material.color.set(heatMapColorOverrides[key] || defColor);
+                setFaceVertexColor(faceId, new THREE.Color(heatMapColorOverrides[key] || defColor));
             }
         } else {
-            /* No tolerance data -> Light Gray or ghosted? */
-            mesh.material.color.setHex(0xe0e0e0);
-            mesh.material.transparent = true;
-            mesh.material.opacity = 0.2;
+            /* No tolerance data -> Light Gray */
+            setFaceVertexColor(faceId, new THREE.Color(0xe0e0e0));
         }
-    });
+    }
     clog("Heat Map: Updated");
 }
 
 function removeHeatMap() {
     isHeatMapActive = false;
-    faceMeshes.forEach(mesh => {
-        mesh.material.transparent = false;
-        mesh.material.opacity = 1.0;
-        if (mesh.userData.savedColor) {
-            mesh.material.color.copy(mesh.userData.savedColor);
-        } else {
-            mesh.material.color.copy(DEFAULT_COLOR);
-        }
-    });
+    if (!mergedMesh) return;
+
+    for (const [faceId, record] of faceRegistry) {
+        const restoreColor = record.savedColor || record.originalColor || DEFAULT_COLOR;
+        setFaceVertexColor(faceId, restoreColor);
+    }
     clog("Heat Map: Deactivated");
 }
 
@@ -352,14 +909,14 @@ function loadHeatMapManager() {
     if (!hmGroups) return;
 
     const tolMap = {};
-    faceMeshes.forEach(mesh => {
-        const tol = mesh.userData.tolerance;
+    for (const [faceId, record] of faceRegistry) {
+        const tol = record.tolerance;
         if (tol && tol.type && tol.type !== 'None') {
             const key = `${tol.type} ${tol.value || ''}`;
             if (!tolMap[key]) tolMap[key] = [];
-            tolMap[key].push(mesh);
+            tolMap[key].push(faceId);
         }
-    });
+    }
 
     const keys = Object.keys(tolMap).sort();
     if (keys.length === 0) {
@@ -367,17 +924,16 @@ function loadHeatMapManager() {
     } else {
         hmGroups.innerHTML = '';
         keys.forEach(key => {
-            const faces = tolMap[key];
+            const faceIds = tolMap[key];
             const isVisible = heatMapVisibility[key] !== false;
 
             /* Calculate default color for this group */
             let defColor = hmColorLoose;
-
+            const firstRecord = faceRegistry.get(faceIds[0]);
             /* Check if first face has a custom color (not default grey) */
-            const firstFace = faces[0];
             let hasCustomColor = false;
-            if (firstFace && firstFace.userData.originalColor) {
-                const hex = "#" + firstFace.userData.originalColor.getHexString();
+            if (firstRecord && firstRecord.originalColor) {
+                const hex = "#" + firstRecord.originalColor.getHexString();
                 if (hex !== "#90a4ae") {
                     defColor = hex;
                     hasCustomColor = true;
@@ -387,7 +943,7 @@ function loadHeatMapManager() {
             if (!hasCustomColor) {
                 /* Heuristic: check first face's value */
                 let isTight = false;
-                const firstTol = firstFace?.userData?.tolerance;
+                const firstTol = firstRecord?.tolerance;
                 if (firstTol && firstTol.value) {
                     const v = parseFloat(firstTol.value);
                     if (!isNaN(v) && v <= 0.005) isTight = true;
@@ -396,14 +952,13 @@ function loadHeatMapManager() {
             }
 
             const activeColor = heatMapColorOverrides[key] || defColor;
-
             /* Store the computed color so applyHeatMap uses it */
             if (!heatMapColorOverrides[key]) {
                 heatMapColorOverrides[key] = activeColor;
             }
 
             const group = document.createElement('div');
-            group.className = 'thread-group'; /* Reuse styling */
+            group.className = 'thread-group';
             if (!isVisible) group.style.opacity = '0.6';
 
             group.innerHTML = `
@@ -418,16 +973,16 @@ function loadHeatMapManager() {
                         <input type="color" class="group-color-picker" value="${activeColor}" style="width:24px; height:24px; border:none; padding:0; background:none; cursor:pointer;">
                         <span class="thread-group-title" style="${!isVisible ? 'text-decoration:line-through; color:#888;' : ''}">${key}</span>
                     </div>
-                    
+
                     <div style="display:flex; align-items:center; gap:8px;">
-                        <span class="thread-group-count">${faces.length}</span>
+                        <span class="thread-group-count">${faceIds.length}</span>
                         <div class="group-icon group-delete" title="Delete Group" style="cursor:pointer; opacity:0.7; color:#ef4444; margin-left:4px;">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
                         </div>
                     </div>
                 </div>
                 <div class="thread-group-content" style="${!isVisible ? 'display:none;' : ''}">
-                    ${faces.map((m, i) => `<div class="thread-item">Face ${i + 1}: ${String(m.userData.faceId).slice(0, 8)}</div>`).join('')}
+                    ${faceIds.map((fid, i) => `<div class="thread-item">Face ${i + 1}: ${String(fid).slice(0, 8)}</div>`).join('')}
                 </div>
             `;
 
@@ -451,12 +1006,9 @@ function loadHeatMapManager() {
             const delBtn = group.querySelector('.group-delete');
             delBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
-                if (!confirm(`Delete tolerance group "${key}"? This will remove tolerances from ${faces.length} faces.`)) return;
+                if (!confirm(`Delete tolerance group "${key}"? This will remove tolerances from ${faceIds.length} faces.`)) return;
 
-                const updates = faces.map(f => ({
-                    face_id: f.userData.faceId,
-                    tolerance: null
-                }));
+                const updates = faceIds.map(fid => ({ face_id: fid, tolerance: null }));
 
                 fetch('/set_tolerance', {
                     method: 'POST',
@@ -466,12 +1018,11 @@ function loadHeatMapManager() {
                     .then(r => r.json())
                     .then(data => {
                         if (data.ok) {
-                            /* Update local state */
-                            faces.forEach(f => {
-                                if (f.userData.tolerance) delete f.userData.tolerance;
+                            faceIds.forEach(fid => {
+                                const rec = faceRegistry.get(fid);
+                                if (rec) rec.tolerance = null;
                             });
                             clog(`Deleted tolerance group: ${key}`, "ok");
-                            /* Refresh UI */
                             loadHeatMapManager();
                             if (isHeatMapActive) applyHeatMap();
                         } else {
@@ -492,7 +1043,7 @@ function loadHeatMapManager() {
                 if (isHeatMapActive) applyHeatMap();
 
                 /* Sync to backend */
-                const updates = faces.map(f => ({ face_id: f.userData.faceId, color: e.target.value }));
+                const updates = faceIds.map(fid => ({ face_id: fid, color: e.target.value }));
                 syncBatchColor(updates);
             });
             picker.addEventListener('click', (e) => e.stopPropagation());
@@ -518,65 +1069,228 @@ function resize() {
 }
 window.addEventListener("resize", resize); resize();
 
+/* ── ViewCube Animation ────────────────────────────── */
+let vcAnimating = false;
+const vcAnimStartOffset = new THREE.Vector3();
+const vcAnimRotQuat = new THREE.Quaternion();
+let vcAnimDist = 0;
+let vcAnimStartTime = 0;
+const _vcTempQuat = new THREE.Quaternion();
+const _vcTempVec  = new THREE.Vector3();
+
+function easeInOutCubic(t) {
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+function animateToDirection(dir) {
+    if (vcAnimating) return;
+    const offset = camera.position.clone().sub(controls.target);
+    vcAnimDist = offset.length();
+    const startDir = offset.normalize();
+    const endDir = dir.clone().normalize();
+
+    /* Near-antiparallel (180° flip) → nudge to avoid degenerate quat */
+    if (startDir.dot(endDir) < -0.999) {
+        endDir.x += 0.01;
+        endDir.normalize();
+    }
+
+    vcAnimStartOffset.copy(startDir);
+    vcAnimRotQuat.setFromUnitVectors(startDir, endDir);
+    vcAnimStartTime = performance.now();
+    vcAnimating = true;
+}
+
+/* Roll animation (CW/CCW rotation of camera.up around view axis) */
+let vcRollAnimating = false;
+const vcRollStartUp = new THREE.Vector3();
+const vcRollEndUp = new THREE.Vector3();
+let vcRollStartTime = 0;
+
+function animateRoll(angle) {
+    if (vcAnimating || vcRollAnimating) return;
+    const viewDir = camera.position.clone().sub(controls.target).normalize();
+    const q = new THREE.Quaternion().setFromAxisAngle(viewDir, angle);
+    vcRollStartUp.copy(camera.up);
+    vcRollEndUp.copy(camera.up).applyQuaternion(q).normalize();
+    vcRollStartTime = performance.now();
+    vcRollAnimating = true;
+}
+
+/* Home: animate to top-right-front corner, reset roll to Z-up, fit model */
+const VC_HOME_DIR = new THREE.Vector3(1, 1, 1).normalize();
+vcHomeBtn.addEventListener('click', () => {
+    vcRollAnimating = false;
+    camera.up.set(0, 0, 1);
+    animateToDirection(VC_HOME_DIR);
+    if (faceGroup) {
+        setTimeout(() => { fitCameraToGroup(faceGroup); }, VC_ANIM_DURATION + 50);
+    }
+});
+
+/* Roll buttons */
+vcWiddershinsBtn.addEventListener('click', () => { animateRoll(Math.PI / 2); });
+vcClockwiseBtn.addEventListener('click', () => { animateRoll(-Math.PI / 2); });
+
+/* Cancel animation when user grabs the camera */
+controls.addEventListener('start', () => { vcAnimating = false; vcRollAnimating = false; });
+
+/* ── ViewCube Interaction (on its own canvas) ──────── */
+function vcHighlight(piece) {
+    if (piece) for (const m of piece.mats) { m.emissive.setHex(VC_HOVER_EMISSIVE); m.emissiveIntensity = 0.4; }
+}
+function vcUnhighlight(piece) {
+    if (piece) for (const m of piece.mats) m.emissive.setHex(0x000000);
+}
+
+function vcNDC(e) {
+    const r = vcRenderer.domElement.getBoundingClientRect();
+    vcMouse.x =  ((e.clientX - r.left) / r.width) * 2 - 1;
+    vcMouse.y = -((e.clientY - r.top) / r.height) * 2 + 1;
+}
+
+let vcPtrDown = { x: 0, y: 0 };
+vcRenderer.domElement.addEventListener('pointerdown', e => {
+    vcPtrDown = { x: e.clientX, y: e.clientY };
+});
+vcRenderer.domElement.addEventListener('pointerup', e => {
+    if (Math.hypot(e.clientX - vcPtrDown.x, e.clientY - vcPtrDown.y) > 5) return;
+    vcNDC(e);
+    vcRaycaster.setFromCamera(vcMouse, vcCamera);
+    const hits = vcRaycaster.intersectObjects(vcMeshes);
+    if (!hits.length) return;
+    const piece = vcPieces.find(p => p.mesh === hits[0].object);
+    if (piece) animateToDirection(piece.dir);
+});
+
+vcRenderer.domElement.addEventListener('pointermove', e => {
+    vcNDC(e);
+    vcRaycaster.setFromCamera(vcMouse, vcCamera);
+    const hits = vcRaycaster.intersectObjects(vcMeshes);
+    if (hits.length) {
+        const piece = vcPieces.find(p => p.mesh === hits[0].object);
+        if (piece && piece !== vcHoveredPiece) {
+            vcUnhighlight(vcHoveredPiece);
+            vcHoveredPiece = piece;
+            vcHighlight(piece);
+        }
+        vcRenderer.domElement.style.cursor = 'pointer';
+    } else {
+        if (vcHoveredPiece) { vcUnhighlight(vcHoveredPiece); vcHoveredPiece = null; }
+        vcRenderer.domElement.style.cursor = '';
+    }
+});
+vcRenderer.domElement.addEventListener('pointerleave', () => {
+    vcUnhighlight(vcHoveredPiece); vcHoveredPiece = null;
+    vcRenderer.domElement.style.cursor = '';
+});
+
 /* ── Render loop ────────────────────────────────── */
 (function animate() {
     requestAnimationFrame(animate);
     controls.update();
 
-    /* Pulsing selection glow (disabled during color picking) */
-    /* Pulsing selection glow (disabled during color picking) */
-    if (selectedMeshes.size > 0 && !isColorPickerActive) {
-        const t = performance.now() * 0.004; /* Faster pulse */
-        const intensity = 0.25 + 0.1 * Math.sin(t); /* Less severe pulse */
-        selectedMeshes.forEach(m => m.material.emissiveIntensity = intensity);
+    /* ViewCube camera-snap animation tick */
+    if (vcAnimating) {
+        const elapsed = performance.now() - vcAnimStartTime;
+        const t = Math.min(elapsed / VC_ANIM_DURATION, 1.0);
+        const e = easeInOutCubic(t);
+        const partialQuat = _vcTempQuat.identity().slerp(vcAnimRotQuat, e);
+        const offset = _vcTempVec.copy(vcAnimStartOffset)
+            .applyQuaternion(partialQuat).multiplyScalar(vcAnimDist);
+        camera.position.copy(controls.target).add(offset);
+        camera.lookAt(controls.target);
+        camera.updateProjectionMatrix();
+        if (t >= 1.0) vcAnimating = false;
+    }
+
+    /* ViewCube roll animation tick */
+    if (vcRollAnimating) {
+        const elapsed = performance.now() - vcRollStartTime;
+        const t = Math.min(elapsed / VC_ANIM_DURATION, 1.0);
+        const e = easeInOutCubic(t);
+        camera.up.copy(vcRollStartUp).lerp(vcRollEndUp, e).normalize();
+        camera.lookAt(controls.target);
+        camera.updateProjectionMatrix();
+        if (t >= 1.0) vcRollAnimating = false;
+    }
+
+    /* Hard zoom-out clamp */
+    const baseFrustum = camera.top - camera.bottom;
+    const minZoom = GRID_CONFIG.zoomOutMinFraction * baseFrustum / modelMaxDim;
+    if (camera.zoom < minZoom) {
+        camera.zoom = minZoom;
+        camera.updateProjectionMatrix();
+    }
+
+    /* Selection highlight — 40% lerp towards bluish white + additive emissive */
+    if (selectedFaceIds.size > 0 && !isColorPickerActive && mergedMesh) {
+        const colorAttr = mergedMesh.geometry.getAttribute('color');
+        for (const faceId of selectedFaceIds) {
+            const record = faceRegistry.get(faceId);
+            if (!record) continue;
+            const base = record.originalColor;
+            const r = Math.min(1, base.r * 0.6 + SELECT_TINT.r * 0.4 + 0.08);
+            const g = Math.min(1, base.g * 0.6 + SELECT_TINT.g * 0.4 + 0.10);
+            const b = Math.min(1, base.b * 0.6 + SELECT_TINT.b * 0.4 + 0.14);
+            for (let i = 0; i < record.vertCount; i++) {
+                colorAttr.setXYZ(record.vertStart + i, r, g, b);
+            }
+        }
+        colorAttr.needsUpdate = true;
+    }
+
+    /* Compute fwidth(worldPos.xy) on CPU for the grid plane (Z = const).
+       Project pixel footprint onto the grid plane along the camera's
+       view direction.  matrixWorld cols: [right, up, localZ, pos].
+       localZ.z (mw[10]) → 0 as camera goes edge-on; clamp to prevent
+       blowup while still correcting for moderate foreshortening. */
+    if (gridMesh) {
+        const zoom = camera.zoom || 1;
+        const fh = (camera.top - camera.bottom) / zoom;
+        const fw = (camera.right - camera.left) / zoom;
+        const pr = window.devicePixelRatio || 1;
+        const devW = (container.clientWidth || 1) * pr;
+        const devH = (container.clientHeight || 1) * pr;
+        const pxR = fw / devW;
+        const pxU = fh / devH;
+        const mw = camera.matrixWorld.elements;
+        /* clamp localZ.z so correction stays finite (≈ 87° max tilt) */
+        const fz = mw[10];
+        const safeFz = Math.abs(fz) > 0.05 ? fz : (fz >= 0 ? 0.05 : -0.05);
+        const k = 1.0 / safeFz;
+        const fwX = Math.abs(pxR * (mw[0] - mw[2] * mw[8] * k))
+                  + Math.abs(pxU * (mw[4] - mw[6] * mw[8] * k));
+        const fwY = Math.abs(pxR * (mw[1] - mw[2] * mw[9] * k))
+                  + Math.abs(pxU * (mw[5] - mw[6] * mw[9] * k));
+        gridMesh.material.uniforms.uFwidthWorld.value.set(
+            Math.max(fwX, 1e-8), Math.max(fwY, 1e-8));
     }
 
     renderer.render(scene, camera);
+
+    /* ── ViewCube (separate canvas) ── */
+    const vcDir = _vcTempVec.copy(camera.position).sub(controls.target).normalize();
+    vcCamera.position.copy(vcDir.multiplyScalar(20));
+    vcCamera.up.copy(camera.up);
+    vcCamera.lookAt(0, 0, 0);
+    vcRenderer.render(vcScene, vcCamera);
 })();
 
 /* ══════════════════════════════════════════════════
-   TOOLBAR TOGGLE HANDLERS
+   LIGHTING MODAL
    ══════════════════════════════════════════════════ */
-function toggle(btn, obj) {
-    btn.classList.toggle("active");
-    const on = btn.classList.contains("active");
-    if (obj) obj.visible = on;
-    return on;
-}
-
-/* Grid & Snap listeners removed */
-if (tbEdges) {
-    tbEdges.addEventListener("click", () => {
-        const on = toggle(tbEdges, edgeGroup);
-        clog(`Edges ${on ? "ON" : "OFF"}`);
-    });
-}
-if (tbFit) {
-    tbFit.addEventListener("click", () => {
-        if (faceGroup) { fitCameraToGroup(faceGroup); clog("Camera fit to model"); }
-    });
-}
-/* Lighting Modal Logic */
 const lightingModal = document.getElementById("lighting-modal");
 const closeLightingBtn = document.getElementById("close-lighting");
-const tbLight = document.getElementById("tb-light");
 const lightPreset = document.getElementById("light-preset");
 const lightAmbient = document.getElementById("light-ambient");
 const lightKey = document.getElementById("light-key");
 const lightFill = document.getElementById("light-fill");
 const lightBack = document.getElementById("light-back");
 
-if (tbLight) {
-    tbLight.addEventListener("click", () => {
-        lightingModal.classList.toggle("hidden");
-        tbLight.classList.toggle("active", !lightingModal.classList.contains("hidden"));
-    });
-}
-
 if (closeLightingBtn) {
     closeLightingBtn.addEventListener("click", () => {
         lightingModal.classList.add("hidden");
-        tbLight.classList.remove("active");
     });
 }
 
@@ -636,13 +1350,19 @@ dropZone.addEventListener('click', () => fileInput.click());
 
 fileInput.addEventListener("change", async () => {
     if (!fileInput.files.length) return;
-    const name = fileInput.files[0].name;
+    const file = fileInput.files[0];
+    const name = file.name;
     uploadLabel.innerHTML = name;
     dropZone.classList.add('has-file');
     clog(`Uploading ${name}...`);
 
     const formData = new FormData();
-    formData.append("file", fileInput.files[0]);
+    formData.append("file", file);
+
+    /* Send pre-set thickness for DXF uploads */
+    if (name.toLowerCase().endsWith(".dxf") && dxfThicknessInput.value) {
+        formData.append("thickness", dxfThicknessInput.value);
+    }
 
     loading.classList.remove("hidden");
     exportSection.classList.add("hidden");
@@ -655,10 +1375,10 @@ fileInput.addEventListener("change", async () => {
         modelUuid = data.uuid || null;
         if (modelUuid) {
             modelUuidEl.textContent = modelUuid;
-            /* Update URL without reload */
             history.pushState(null, '', '/' + modelUuid);
             clog(`Model persistent at /${modelUuid}`);
         }
+        _applyDxfState(data);
         clog(`Loaded ${data.faces.length} faces from ${name}`, "ok");
         buildScene(data.faces);
     } catch (err) {
@@ -668,50 +1388,227 @@ fileInput.addEventListener("change", async () => {
     }
 });
 
+/* ── DXF thickness state ─────────────────────────── */
+function _applyDxfState(data) {
+    isDxfModel = !!data.is_dxf;
+    if (isDxfModel) {
+        currentThickness = data.thickness;
+        dxfThicknessInput.value = currentThickness;
+        dxfCurrentLabel.textContent = currentThickness.toFixed(4);
+        dxfThicknessSection.classList.remove("hidden");
+        clog(`DXF extruded at thickness ${currentThickness.toFixed(4)}`, "ok");
+    } else {
+        currentThickness = null;
+        dxfThicknessSection.classList.add("hidden");
+    }
+}
+
+dxfUpdateBtn.addEventListener("click", async () => {
+    if (!modelUuid || !isDxfModel) return;
+    const val = parseFloat(dxfThicknessInput.value);
+    if (isNaN(val) || val <= 0) { clog("Invalid thickness", "err"); return; }
+
+    loading.classList.remove("hidden");
+    deselectAll();
+    try {
+        const resp = await fetch(`/re-extrude/${modelUuid}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ thickness: val }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) { clog(data.error || "Re-extrude failed", "err"); return; }
+        currentThickness = data.thickness;
+        dxfCurrentLabel.textContent = currentThickness.toFixed(4);
+        dxfThicknessInput.value = currentThickness;
+        clog(`Re-extruded at thickness ${currentThickness.toFixed(4)}`, "ok");
+        buildScene(data.faces);
+    } catch (err) {
+        clog("Re-extrude error: " + err.message, "err");
+    } finally {
+        loading.classList.add("hidden");
+    }
+});
+
 /* ══════════════════════════════════════════════════
    BUILD SCENE
    ══════════════════════════════════════════════════ */
 function buildScene(faces) {
+    if (gridMesh) { scene.remove(gridMesh); gridMesh.geometry.dispose(); gridMesh.material.dispose(); gridMesh = null; }
     if (faceGroup) { scene.remove(faceGroup); faceGroup.traverse(c => { if (c.geometry) c.geometry.dispose(); if (c.material) c.material.dispose(); }); }
     if (edgeGroup) { scene.remove(edgeGroup); edgeGroup.traverse(c => { if (c.geometry) c.geometry.dispose(); if (c.material) c.material.dispose(); }); }
-    faceMeshes = []; selectedMeshes.clear();
+    if (highlightEdgeMesh) { scene.remove(highlightEdgeMesh); highlightEdgeMesh.geometry.dispose(); highlightEdgeMesh.material.dispose(); }
+    faceRegistry.clear(); selectedFaceIds.clear(); mergedMesh = null; mergedEdgeMesh = null; highlightEdgeMesh = null;
     faceGroup = new THREE.Group();
     edgeGroup = new THREE.Group();
 
-    faces.forEach(fd => {
-        const geo = new THREE.BufferGeometry();
-        geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(fd.vertices), 3));
-        if (fd.normals?.length) geo.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(fd.normals), 3));
-        if (fd.indices?.length) geo.setIndex(fd.indices);
-        if (!fd.normals?.length) geo.computeVertexNormals();
+    /* 1. Sum totals */
+    let totalVerts = 0, totalIndices = 0;
+    for (const fd of faces) {
+        const vCount = fd.vertices.length / 3;
+        totalVerts += vCount;
+        totalIndices += (fd.indices?.length) || vCount;
+    }
 
+    /* 2. Allocate merged typed arrays */
+    const positions = new Float32Array(totalVerts * 3);
+    const normals = new Float32Array(totalVerts * 3);
+    const colors = new Float32Array(totalVerts * 3);
+    const faceIdArr = new Int32Array(totalVerts);
+    const indices = new Uint32Array(totalIndices);
+
+    /* 3. Fill buffers face-by-face */
+    let vertOffset = 0, indexOffset = 0;
+    const edgeArrays = [];
+    const edgeFaceIdMap = []; /* parallel: { faceId, vertCount } per entry */
+    let totalEdgeFloats = 0;
+
+    for (const fd of faces) {
+        const vCount = fd.vertices.length / 3;
+        const srcIndices = fd.indices || [];
+        const iCount = srcIndices.length || vCount;
+
+        /* Positions */
+        positions.set(fd.vertices, vertOffset * 3);
+
+        /* Normals (copy if provided) */
+        if (fd.normals?.length) {
+            normals.set(fd.normals, vertOffset * 3);
+        }
+
+        /* Vertex colors */
         const faceColor = fd.color ? new THREE.Color(fd.color) : DEFAULT_COLOR.clone();
-        const mat = new THREE.MeshPhongMaterial({ color: faceColor, side: THREE.DoubleSide, shininess: 40, specular: new THREE.Color(0x222222) });
-        const mesh = new THREE.Mesh(geo, mat);
-        mesh.userData = {
-            faceId: fd.id,
-            originalColor: faceColor.clone(),
-            vertCount: fd.vertices.length / 3,
-            triCount: fd.indices.length / 3,
-            thread: fd.thread || null,
-            tolerance: fd.tolerance || null
-        };
-        faceGroup.add(mesh);
-        faceMeshes.push(mesh);
-    });
+        for (let v = 0; v < vCount; v++) {
+            const ci = (vertOffset + v) * 3;
+            colors[ci] = faceColor.r;
+            colors[ci + 1] = faceColor.g;
+            colors[ci + 2] = faceColor.b;
+        }
 
-    faceMeshes.forEach(src => {
-        const edges = new THREE.EdgesGeometry(src.geometry, 15);
-        /* Thicker edges: increased opacity + linewidth (visual weight) */
-        edgeGroup.add(new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0x37474f, opacity: 0.25, transparent: true, linewidth: 2 })));
+        /* FaceId attribute */
+        faceIdArr.fill(fd.id, vertOffset, vertOffset + vCount);
+
+        /* Indices with vertex offset */
+        if (srcIndices.length) {
+            for (let i = 0; i < srcIndices.length; i++) {
+                indices[indexOffset + i] = srcIndices[i] + vertOffset;
+            }
+        } else {
+            for (let i = 0; i < vCount; i++) {
+                indices[indexOffset + i] = vertOffset + i;
+            }
+        }
+
+        /* Temp geometry for normals computation + edge extraction */
+        const tmpGeo = new THREE.BufferGeometry();
+        tmpGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(fd.vertices), 3));
+        if (srcIndices.length) tmpGeo.setIndex(new THREE.BufferAttribute(new Uint32Array(srcIndices), 1));
+
+        if (!fd.normals?.length) {
+            tmpGeo.computeVertexNormals();
+            normals.set(tmpGeo.getAttribute('normal').array, vertOffset * 3);
+        } else {
+            tmpGeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(fd.normals), 3));
+        }
+
+        const edgeGeo = new THREE.EdgesGeometry(tmpGeo, 15);
+        const edgePos = edgeGeo.getAttribute('position');
+        if (edgePos) {
+            const arr = new Float32Array(edgePos.array);
+            edgeArrays.push(arr);
+            edgeFaceIdMap.push({ faceId: fd.id, vertCount: arr.length / 3 });
+            totalEdgeFloats += arr.length;
+        }
+        edgeGeo.dispose();
+        tmpGeo.dispose();
+
+        /* Register face */
+        faceRegistry.set(fd.id, {
+            faceId: fd.id,
+            vertStart: vertOffset,
+            vertCount: vCount,
+            indexStart: indexOffset,
+            indexCount: iCount,
+            originalColor: faceColor.clone(),
+            savedColor: null,
+            thread: fd.thread || null,
+            tolerance: fd.tolerance || null,
+            triCount: Math.floor(iCount / 3),
+            surfaceType: null,
+        });
+
+        vertOffset += vCount;
+        indexOffset += iCount;
+    }
+
+    /* 4. Create single merged mesh */
+    const mergedGeo = new THREE.BufferGeometry();
+    mergedGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    mergedGeo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    mergedGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    mergedGeo.setAttribute('faceId', new THREE.BufferAttribute(faceIdArr, 1));
+    mergedGeo.setIndex(new THREE.BufferAttribute(indices, 1));
+
+    const mergedMat = new THREE.MeshPhongMaterial({
+        vertexColors: true,
+        side: THREE.DoubleSide,
+        shininess: 40,
+        specular: new THREE.Color(0x222222),
     });
+    mergedMesh = new THREE.Mesh(mergedGeo, mergedMat);
+    faceGroup.add(mergedMesh);
+
+    /* 5. Merge edges into single LineSegments */
+    mergedEdgeMesh = null;
+    highlightEdgeMesh = null;
+    if (totalEdgeFloats > 0) {
+        const mergedEdgePositions = new Float32Array(totalEdgeFloats);
+        let edgeOffset = 0, edgeVertOffset = 0;
+
+        for (let i = 0; i < edgeArrays.length; i++) {
+            const arr = edgeArrays[i];
+            const info = edgeFaceIdMap[i];
+            mergedEdgePositions.set(arr, edgeOffset);
+
+            /* Record edge vertex range in faceRegistry */
+            const record = faceRegistry.get(info.faceId);
+            if (record) {
+                record.edgeVertStart = edgeVertOffset;
+                record.edgeVertCount = info.vertCount;
+            }
+
+            edgeOffset += arr.length;
+            edgeVertOffset += info.vertCount;
+        }
+
+        const mergedEdgeGeo = new THREE.BufferGeometry();
+        mergedEdgeGeo.setAttribute('position', new THREE.BufferAttribute(mergedEdgePositions, 3));
+        mergedEdgeMesh = new THREE.LineSegments(
+            mergedEdgeGeo,
+            new THREE.LineBasicMaterial({ color: 0x37474f, opacity: 0.25, transparent: true, linewidth: 2 })
+        );
+        edgeGroup.add(mergedEdgeMesh);
+
+        /* Pre-allocate highlight overlay (same max size, drawn on top) */
+        const hlGeo = new THREE.BufferGeometry();
+        hlGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(totalEdgeFloats), 3));
+        hlGeo.setDrawRange(0, 0);
+        highlightEdgeMesh = new THREE.LineSegments(hlGeo,
+            new THREE.LineBasicMaterial({ color: SELECT_EDGE_COLOR, depthTest: false, linewidth: 2 })
+        );
+        scene.add(highlightEdgeMesh);
+    }
 
     scene.add(faceGroup);
     scene.add(edgeGroup);
-    /* Respect current toolbar state */
-    edgeGroup.visible = tbEdges.classList.contains("active");
+    /* Respect current ViewCube dropdown state */
+    edgeGroup.visible = vcEdgesOn;
 
     fitCameraToGroup(faceGroup);
+
+    const box = new THREE.Box3().setFromObject(faceGroup);
+    createGridPlane(box, modelCentroid);
+
     exportSection.classList.remove("hidden");
 
     /* Populate Hole Wizard with new model data */
@@ -725,8 +1622,9 @@ function fitCameraToGroup(group) {
     const size = box.getSize(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z);
 
-    /* Store model centroid for SolidWorks-style orbiting */
+    /* Store model centroid for SolidWorks-style orbiting + zoom clamp */
     modelCentroid.copy(center);
+    modelMaxDim = maxDim;
     controls.target.copy(center);
 
     /* Set orthographic frustum to fit model with padding */
@@ -738,11 +1636,11 @@ function fitCameraToGroup(group) {
     camera.left = -frustumHeight * aspect / 2;
     camera.right = frustumHeight * aspect / 2;
 
-    /* Position camera at isometric angle (front-left-bottom view) */
-    const isoOffset = new THREE.Vector3(-1, -1, 1).normalize().multiplyScalar(maxDim * 2);
+    /* Position camera at home angle (top-right-front corner) */
+    const isoOffset = new THREE.Vector3(1, 1, 1).normalize().multiplyScalar(maxDim * 2);
     camera.position.copy(center.clone().add(isoOffset));
     camera.up.set(0, 0, 1); /* Z-up for this view angle */
-    camera.near = 0.01;
+    camera.near = -maxDim * 100;
     camera.far = maxDim * 100;
     camera.updateProjectionMatrix();
     camera.lookAt(center);
@@ -767,70 +1665,81 @@ function onPointerUp(e) {
     mouse.x = ((e.clientX - r.left) / r.width) * 2 - 1;
     mouse.y = -((e.clientY - r.top) / r.height) * 2 + 1;
     raycaster.setFromCamera(mouse, camera);
-    const hits = raycaster.intersectObjects(faceMeshes);
 
     /* Handle Multi-select with Shift/Ctrl */
+    if (!mergedMesh) return;
+    const hits = raycaster.intersectObjects([mergedMesh]);
     const isMulti = e.shiftKey || e.ctrlKey || e.metaKey;
-    hits.length ? selectFace(hits[0].object, isMulti) : deselectAll();
+
+    if (hits.length) {
+        const faceIdAttr = mergedMesh.geometry.getAttribute('faceId');
+        const hitFaceId = faceIdAttr.getX(hits[0].face.a);
+        selectFace(hitFaceId, isMulti);
+    } else {
+        deselectAll();
+    }
 }
 
-function selectFace(mesh, isMulti = false) {
+function selectFace(faceId, isMulti = false) {
+    const record = faceRegistry.get(faceId);
+    if (!record) return;
+
     if (!isMulti) {
-        /* If single select, clear others unless clicking already selected one (toggle behavior optional, standard CAD usually clears) */
-        if (!selectedMeshes.has(mesh) || selectedMeshes.size > 1) deselectAll();
+        if (!selectedFaceIds.has(faceId) || selectedFaceIds.size > 1) deselectAll();
     }
 
-    if (selectedMeshes.has(mesh)) {
-        /* Deselect if already selected (toggle) */
-        mesh.material.emissive.set(0x000000);
-        mesh.material.emissiveIntensity = 0;
-        selectedMeshes.delete(mesh);
-        if (selectedMeshes.size === 0) rightPanel.classList.add("hidden");
+    if (selectedFaceIds.has(faceId)) {
+        /* Toggle OFF — restore original color */
+        setFaceVertexColor(faceId, record.originalColor);
+        selectedFaceIds.delete(faceId);
+        updateEdgeHighlight();
+        if (selectedFaceIds.size === 0) rightPanel.classList.add("hidden");
     } else {
-        /* Select new face */
-        selectedMeshes.add(mesh);
-        mesh.material.emissive.copy(SELECT_EMISSIVE);
-        mesh.material.emissiveIntensity = 0.25;
+        /* Select new face — tint will be applied by render loop pulsing */
+        selectedFaceIds.add(faceId);
 
         /* Switch to Properties View automatically */
         if (activeView !== 'props' || rightPanel.classList.contains("hidden")) {
             switchRightPanelView('props');
         } else {
-            /* Already open & props, ensure UI is visible (redundant but safe) */
             rightPanel.classList.remove("hidden");
         }
 
         /* Update UI with last selected face info */
-        rpFaceId.textContent = selectedMeshes.size > 1 ? `${selectedMeshes.size} faces` : `#${mesh.userData.faceId}`;
+        rpFaceId.textContent = selectedFaceIds.size > 1 ? `${selectedFaceIds.size} faces` : `#${faceId}`;
         rpFaceType.textContent = "Planar";
-        rpFaceArea.textContent = `${mesh.userData.triCount} tris`;
-        colorPicker.value = "#" + mesh.material.color.getHexString();
+        rpFaceArea.textContent = `${record.triCount} tris`;
+        colorPicker.value = "#" + record.originalColor.getHexString();
 
-        const th = mesh.userData.thread;
-        /* Only show thread info if single select or (future) common props */
-        if (selectedMeshes.size === 1) {
+        /* Only show thread info if single select */
+        if (selectedFaceIds.size === 1) {
+            const th = record.thread;
             if (cbThreadType) cbThreadType.setValue(th?.type || "");
             if (cbThreadSize) { cbThreadSize.setOptions(threadOptions.sizes[th?.type] || []); cbThreadSize.setValue(th?.size || ""); }
             if (cbThreadPitch) { cbThreadPitch.setOptions(threadOptions.pitches[th?.type] || []); cbThreadPitch.setValue(th?.pitch || ""); }
             if (cbThreadClass) cbThreadClass.setValue(th?.class || "");
 
-            const tol = mesh.userData.tolerance;
+            const tol = record.tolerance;
             if (cbTolType) cbTolType.setValue(tol?.type || "");
             if (cbTolValue) cbTolValue.setValue(tol?.value || "");
             if (inpDatum) inpDatum.value = tol?.datum || "";
         }
 
         rightPanel.classList.remove("hidden");
-        clog(`Selected Face #${mesh.userData.faceId}`);
+        clog(`Selected Face #${faceId}`);
     }
+    updateEdgeHighlight();
 }
 
 function deselectAll() {
-    selectedMeshes.forEach(m => {
-        m.material.emissive.set(0x000000);
-        m.material.emissiveIntensity = 0;
-    });
-    selectedMeshes.clear();
+    if (mergedMesh) {
+        for (const faceId of selectedFaceIds) {
+            const record = faceRegistry.get(faceId);
+            if (record) setFaceVertexColor(faceId, record.originalColor);
+        }
+    }
+    selectedFaceIds.clear();
+    updateEdgeHighlight();
     rightPanel.classList.add("hidden");
 }
 
@@ -844,40 +1753,41 @@ rpClose.addEventListener("click", deselectAll);
 /* ══════════════════════════════════════════════════
    COLOR SYNC
    ══════════════════════════════════════════════════ */
-/* Disable selection glow while color picker is active */
+/* Disable selection tint while color picker is active */
 colorPicker.addEventListener("focus", () => {
     isColorPickerActive = true;
-    selectedMeshes.forEach(m => {
-        m.material.emissive.set(0x000000);
-        m.material.emissiveIntensity = 0;
-    });
+    /* Restore original colors (stop tinting) */
+    for (const faceId of selectedFaceIds) {
+        const record = faceRegistry.get(faceId);
+        if (record) setFaceVertexColor(faceId, record.originalColor);
+    }
 });
 
 colorPicker.addEventListener("blur", () => {
     isColorPickerActive = false;
-    selectedMeshes.forEach(m => m.material.emissive.copy(SELECT_EMISSIVE));
+    /* Render loop will re-apply tint on next frame */
 });
 
 colorPicker.addEventListener("input", e => {
-    if (selectedMeshes.size === 0) return;
+    if (selectedFaceIds.size === 0) return;
     const c = new THREE.Color(e.target.value);
 
-    selectedMeshes.forEach(m => {
-        m.material.color.copy(c);
-        m.userData.originalColor = c.clone();
-    });
+    for (const faceId of selectedFaceIds) {
+        const record = faceRegistry.get(faceId);
+        if (record) {
+            record.originalColor = c.clone();
+            setFaceVertexColor(faceId, c);
+        }
+    }
 
     /* Batch sync color for all selected faces */
-    if (selectedMeshes.size > 0) {
-        /* Prepare batch update payload */
-        pendingBatchUpdates = [];
-        selectedMeshes.forEach(m => {
-            pendingBatchUpdates.push({ face_id: m.userData.faceId, color: e.target.value });
-        });
-
-        clearTimeout(colorSyncTimer);
-        colorSyncTimer = setTimeout(() => syncBatchColor(pendingBatchUpdates), 150);
+    pendingBatchUpdates = [];
+    for (const faceId of selectedFaceIds) {
+        pendingBatchUpdates.push({ face_id: faceId, color: e.target.value });
     }
+
+    clearTimeout(colorSyncTimer);
+    colorSyncTimer = setTimeout(() => syncBatchColor(pendingBatchUpdates), 150);
 });
 
 /* Batch update state */
@@ -915,21 +1825,24 @@ async function flushColorSync() {
 }
 
 resetColorBtn.addEventListener("click", () => {
-    if (selectedMeshes.size === 0) return;
+    if (selectedFaceIds.size === 0) return;
     clearTimeout(colorSyncTimer); pendingSyncFaceId = null; pendingSyncHex = null;
 
     const defHex = "#" + DEFAULT_COLOR.getHexString();
     colorPicker.value = defHex;
 
     const updates = [];
-    selectedMeshes.forEach(m => {
-        m.material.color.copy(DEFAULT_COLOR);
-        m.userData.originalColor = DEFAULT_COLOR.clone();
-        updates.push({ face_id: m.userData.faceId, color: defHex });
-    });
+    for (const faceId of selectedFaceIds) {
+        const record = faceRegistry.get(faceId);
+        if (record) {
+            record.originalColor = DEFAULT_COLOR.clone();
+            setFaceVertexColor(faceId, DEFAULT_COLOR);
+        }
+        updates.push({ face_id: faceId, color: defHex });
+    }
 
     syncBatchColor(updates);
-    clog(`Reset color on ${selectedMeshes.size} faces`);
+    clog(`Reset color on ${selectedFaceIds.size} faces`);
 });
 
 /* ══════════════════════════════════════════════════
@@ -1033,64 +1946,6 @@ const _rp = document.getElementById("right-panel");
 /* Legacy Heat Map code removed */
 
 /* ══════════════════════════════════════════════════
-   VIEW CONTROLS - Reliable button-based view switching
-   ══════════════════════════════════════════════════ */
-function setView(viewName) {
-    const dist = camera.position.distanceTo(controls.target);
-    const t = controls.target.clone();
-    let direction, up;
-
-    switch (viewName) {
-        case 'front':
-            direction = new THREE.Vector3(0, 0, 1);
-            up = new THREE.Vector3(0, 1, 0);
-            break;
-        case 'back':
-            direction = new THREE.Vector3(0, 0, -1);
-            up = new THREE.Vector3(0, 1, 0);
-            break;
-        case 'top':
-            direction = new THREE.Vector3(0, 1, 0);
-            up = new THREE.Vector3(0, 0, -1);
-            break;
-        case 'bottom':
-            direction = new THREE.Vector3(0, -1, 0);
-            up = new THREE.Vector3(0, 0, 1);
-            break;
-        case 'left':
-            direction = new THREE.Vector3(-1, 0, 0);
-            up = new THREE.Vector3(0, 1, 0);
-            break;
-        case 'right':
-            direction = new THREE.Vector3(1, 0, 0);
-            up = new THREE.Vector3(0, 1, 0);
-            break;
-        case 'iso':
-        default:
-            /* Front-left-bottom isometric */
-            direction = new THREE.Vector3(-1, -1, 1).normalize();
-            up = new THREE.Vector3(0, 0, 1);
-            break;
-    }
-
-    const offset = direction.multiplyScalar(dist);
-    camera.position.copy(t).add(offset);
-    camera.up.copy(up);
-    camera.lookAt(t);
-    camera.updateProjectionMatrix();
-    controls.update();
-    clog(`View: ${viewName}`);
-}
-
-/* View button click handlers */
-document.querySelectorAll('.view-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-        const view = btn.dataset.view;
-        if (view) setView(view);
-    });
-});
-
-/* ══════════════════════════════════════════════════
    HOLE WIZARD
 /* ── Tabbed View Logic ───────────────────────────── */
 const rpTabs = document.querySelectorAll(".rp-tab");
@@ -1182,17 +2037,18 @@ const holePalette = [
 
 function applyHoleMode() {
     isHoleModeActive = true;
+    if (!mergedMesh) return;
 
     /* 1. Identify Groups */
     const threadMap = {};
-    faceMeshes.forEach(mesh => {
-        const thread = mesh.userData.thread;
+    for (const [faceId, record] of faceRegistry) {
+        const thread = record.thread;
         if (thread && thread.type && thread.type !== 'None') {
             const key = `${thread.type} ${thread.size || ''}`;
             if (!threadMap[key]) threadMap[key] = [];
-            threadMap[key].push(mesh);
+            threadMap[key].push(faceId);
         }
-    });
+    }
 
     /* Assign color index to keys */
     const keys = Object.keys(threadMap).sort();
@@ -1200,77 +2056,67 @@ function applyHoleMode() {
     keys.forEach((k, i) => {
         /* Determine default color from first face */
         let defColor = holePalette[i % holePalette.length];
-        const faces = threadMap[k];
-        if (faces && faces.length > 0) {
-            const f = faces[0];
-            if (f.userData.originalColor && f.userData.originalColor.getHexString() !== "90a4ae") {
-                defColor = "#" + f.userData.originalColor.getHexString();
+        const fids = threadMap[k];
+        if (fids && fids.length > 0) {
+            const rec = faceRegistry.get(fids[0]);
+            if (rec && rec.originalColor.getHexString() !== "90a4ae") {
+                defColor = "#" + rec.originalColor.getHexString();
             }
         }
-
         /* Use override if available, else default */
         colorMap[k] = groupColorOverrides[k] || defColor;
     });
 
     /* 2. Apply Colors */
-    faceMeshes.forEach(mesh => {
+    for (const [faceId, record] of faceRegistry) {
         // Save original color if not saved
-        if (!mesh.userData.savedColor) {
-            mesh.userData.savedColor = mesh.material.color.clone();
+        if (!record.savedColor) {
+            record.savedColor = record.originalColor.clone();
         }
 
-        const thread = mesh.userData.thread;
-        const isCyl = mesh.userData.surfaceType === 'Cylinder';
+        const thread = record.thread;
+        const isCyl = record.surfaceType === 'Cylinder';
 
         if (thread && thread.type && thread.type !== 'None') {
             // Threaded Hole -> Group Color
             const key = `${thread.type} ${thread.size || ''}`;
             if (groupVisibility[key] !== false) {
-                mesh.material.color.set(colorMap[key]);
+                setFaceVertexColor(faceId, new THREE.Color(colorMap[key]));
             } else {
-                mesh.material.color.setHex(0xf0f0f0);
+                setFaceVertexColor(faceId, new THREE.Color(0xf0f0f0));
             }
         }
         else if (isCyl) {
-            // Plain Cylinder -> Generic Hole Color (e.g., Light Blue or just dark grey to stand out less than thread?)
-            // For now, let's make them distinct or just keep them ghosted if they aren't "threaded"?
-            // User said "color to each group". If it's just a hole without thread, maybe treat as "Unthreaded"?
-            // Let's use a specific color for unthreaded cylinders to aid ID.
-            mesh.material.color.setHex(0x00bcd4); // Cyan for unthreaded cylinders
+            // Plain Cylinder -> Cyan for unthreaded cylinders
+            setFaceVertexColor(faceId, new THREE.Color(0x00bcd4));
         }
         else {
             // Non-hole -> Ghost (Slight Gray)
-            mesh.material.color.setHex(0xf0f0f0);
+            setFaceVertexColor(faceId, new THREE.Color(0xf0f0f0));
         }
-    });
+    }
     clog("Hole Mode: Active");
 }
 
 function removeHoleMode() {
     if (!isHoleModeActive) return;
     isHoleModeActive = false;
+    if (!mergedMesh) return;
 
-    faceMeshes.forEach(mesh => {
-        if (mesh.userData.savedColor) {
-            mesh.material.color.copy(mesh.userData.savedColor);
-            // mesh.userData.savedColor = null; // Don't clear, Heatmap uses it too. 
-            // Actually heatmap logic checks if !savedColor then saves. 
-            // If we keep it, we might persist stale colors if we aren't careful.
-            // But standard behavior is: savedColor = original DB color.
-        } else {
-            mesh.material.color.set(DEFAULT_COLOR);
-        }
-    });
+    for (const [faceId, record] of faceRegistry) {
+        const restoreColor = record.savedColor || record.originalColor || DEFAULT_COLOR;
+        setFaceVertexColor(faceId, restoreColor);
+    }
     clog("Hole Mode: Deactivated");
 }
 
-async function deleteThreadGroup(threadKey, faces) {
-    if (!confirm(`Remove thread "${threadKey}" from ${faces.length} faces?`)) return;
+async function deleteThreadGroup(threadKey, faceIds) {
+    if (!confirm(`Remove thread "${threadKey}" from ${faceIds.length} faces?`)) return;
 
     /* Prepare updates to set thread to None */
-    const updates = faces.map(m => ({
-        face_id: m.userData.faceId,
-        thread: { type: "None", size: "None" } // backend might expect dict
+    const updates = faceIds.map(fid => ({
+        face_id: fid,
+        thread: { type: "None", size: "None" }
     }));
 
     try {
@@ -1283,13 +2129,13 @@ async function deleteThreadGroup(threadKey, faces) {
         const d = await r.json();
         if (d.db_updated_count) clog(`Removed thread from ${d.db_updated_count} faces`, "ok");
 
-        /* Update local userData and UI */
-        faces.forEach(m => {
-            m.userData.thread = { type: 'None', size: 'None' };
+        /* Update local data and UI */
+        faceIds.forEach(fid => {
+            const rec = faceRegistry.get(fid);
+            if (rec) rec.thread = { type: 'None', size: 'None' };
         });
 
         loadHoleManager(); // Refresh UI
-        // applyHoleMode(); // Auto-refreshed by loadHoleManager if active
     } catch (e) {
         clog("Failed to delete group: " + e, "err");
     }
@@ -1300,25 +2146,25 @@ function loadHoleManager() {
     const threadGroups = document.getElementById('thread-groups');
     const holeList = document.getElementById('hole-list');
 
-    if (!threadGroups || !holeList) return;
+    if (!threadGroups) return;
 
     /* Collect faces with thread metadata */
-    const threadMap = {};  /* { "UNC 1/4-20": [mesh1, mesh2, ...] } */
+    const threadMap = {};  /* { "UNC 1/4-20": [faceId1, faceId2, ...] } */
     const holeData = [];   /* Cylindrical faces with diameters */
 
-    faceMeshes.forEach(mesh => {
-        const thread = mesh.userData.thread;
+    for (const [faceId, record] of faceRegistry) {
+        const thread = record.thread;
         if (thread && thread.type && thread.type !== 'None') {
             const key = `${thread.type} ${thread.size || ''}`;
             if (!threadMap[key]) threadMap[key] = [];
-            threadMap[key].push(mesh);
+            threadMap[key].push(faceId);
         }
 
         /* Also collect cylindrical faces by surface type */
-        if (mesh.userData.surfaceType === 'Cylinder') {
-            holeData.push(mesh);
+        if (record.surfaceType === 'Cylinder') {
+            holeData.push(faceId);
         }
-    });
+    }
 
     /* Render thread groups */
     const threadKeys = Object.keys(threadMap);
@@ -1327,23 +2173,21 @@ function loadHoleManager() {
     } else {
         threadGroups.innerHTML = '';
         threadKeys.forEach(key => {
-            const faces = threadMap[key];
+            const faceIds = threadMap[key];
 
             /* Determine default color from first face in group */
-            const firstFace = faces[0];
+            const firstRecord = faceRegistry.get(faceIds[0]);
             let defaultColor = holePalette[threadKeys.indexOf(key) % holePalette.length];
 
             /* If face has a custom color (not default #90a4ae), use it */
-            if (firstFace && firstFace.userData.originalColor) {
-                const fc = firstFace.userData.originalColor;
-                /* Compare with default #90a4ae (approximate check) */
-                if (fc.getHexString() !== "90a4ae") {
-                    defaultColor = "#" + fc.getHexString();
+            if (firstRecord && firstRecord.originalColor) {
+                if (firstRecord.originalColor.getHexString() !== "90a4ae") {
+                    defaultColor = "#" + firstRecord.originalColor.getHexString();
                 }
             }
 
             const activeColor = groupColorOverrides[key] || defaultColor;
-            const isVisible = groupVisibility[key] !== false; /* Default true */
+            const isVisible = groupVisibility[key] !== false;
 
             const group = document.createElement('div');
             group.className = 'thread-group';
@@ -1363,9 +2207,9 @@ function loadHoleManager() {
                         <input type="color" class="group-color-picker" value="${activeColor}" style="width:24px; height:24px; border:none; padding:0; background:none; cursor:pointer;">
                         <span class="thread-group-title" style="${!isVisible ? 'text-decoration:line-through; color:#888;' : ''}">${key}</span>
                     </div>
-                    
+
                     <div style="display:flex; align-items:center; gap:8px;">
-                        <span class="thread-group-count">${faces.length}</span>
+                        <span class="thread-group-count">${faceIds.length}</span>
                         <!-- X Icon -->
                         <div class="group-icon group-delete-btn" title="Delete Group" style="cursor:pointer; opacity:0.7; color:#f44336; margin-left:8px;">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
@@ -1373,7 +2217,7 @@ function loadHoleManager() {
                     </div>
                 </div>
                 <div class="thread-group-content" style="${!isVisible ? 'display:none;' : ''}">
-                    ${faces.map((m, i) => `<div class="thread-item">Face ${i + 1}: ${String(m.userData.faceId).slice(0, 8)}</div>`).join('')}
+                    ${faceIds.map((fid, i) => `<div class="thread-item">Face ${i + 1}: ${String(fid).slice(0, 8)}</div>`).join('')}
                 </div>
             `;
 
@@ -1385,7 +2229,7 @@ function loadHoleManager() {
                 if (isHoleModeActive) applyHoleMode();
 
                 /* Sync to backend */
-                const updates = faces.map(f => ({ face_id: f.userData.faceId, color: e.target.value }));
+                const updates = faceIds.map(fid => ({ face_id: fid, color: e.target.value }));
                 syncBatchColor(updates);
             });
             picker.addEventListener('click', (e) => e.stopPropagation());
@@ -1402,7 +2246,7 @@ function loadHoleManager() {
             const delIcon = group.querySelector('.group-delete-btn');
             delIcon.addEventListener('click', (e) => {
                 e.stopPropagation();
-                deleteThreadGroup(key, faces);
+                deleteThreadGroup(key, faceIds);
             });
 
             group.querySelector('.thread-group-header').addEventListener('click', (e) => {
@@ -1415,7 +2259,7 @@ function loadHoleManager() {
                 item.addEventListener('click', (e) => {
                     e.stopPropagation();
                     deselectAll();
-                    selectFace(faces[i], false);
+                    selectFace(faceIds[i], false);
                 });
             });
             threadGroups.appendChild(group);
@@ -1423,10 +2267,12 @@ function loadHoleManager() {
     }
 
     /* Render hole list (by diameter for cylindrical faces) */
-    if (holeData.length === 0) {
-        holeList.innerHTML = '<div style="color:#6b7280; font-size:11px; font-style:italic;">No cylindrical faces detected.</div>';
-    } else {
-        holeList.innerHTML = `<div style="color:#d1d5db; font-size:11px;">${holeData.length} cylindrical face(s) found</div>`;
+    if (holeList) {
+        if (holeData.length === 0) {
+            holeList.innerHTML = '<div style="color:#6b7280; font-size:11px; font-style:italic;">No cylindrical faces detected.</div>';
+        } else {
+            holeList.innerHTML = `<div style="color:#d1d5db; font-size:11px;">${holeData.length} cylindrical face(s) found</div>`;
+        }
     }
 
     clog(`Hole Wizard: ${threadKeys.length} thread types, ${holeData.length} cylinders`, 'info');
@@ -1479,6 +2325,8 @@ if (sidebarPin) {
         sidebarPin.innerHTML = isCollapsed
             ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6" /></svg>'
             : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6" /></svg>';
+        /* Resize renderer after CSS transition completes */
+        setTimeout(resize, 320);
         clog(`Sidebar ${isCollapsed ? "collapsed" : "expanded"}`);
     });
 }
@@ -1506,6 +2354,7 @@ window.addEventListener("DOMContentLoaded", () => {
                 if (data.error) { clog("Load error: " + data.error, "err"); return; }
                 modelUuid = data.uuid;
                 modelUuidEl.textContent = modelUuid;
+                _applyDxfState(data);
                 buildScene(data.faces);
                 dropZone.classList.add('has-file');
                 uploadLabel.innerHTML = `Loaded: ${modelUuid.substring(0, 8)}...`;
@@ -1563,16 +2412,12 @@ window.adminClearMetadata = async (scope = "all") => {
             deselectAll();
 
             // Visual and Data reset
-            faceMeshes.forEach(mesh => {
-                mesh.material.color.setHex(0x90a4ae); // DEFAULT_COLOR hex
-                if (mesh.userData) {
-                    mesh.userData.thread = null;
-                    mesh.userData.tolerance = null;
-                    if (mesh.userData.originalColor) {
-                        mesh.userData.originalColor.setHex(0x90a4ae);
-                    }
-                }
-            });
+            for (const [faceId, record] of faceRegistry) {
+                record.originalColor.setHex(0x90a4ae);
+                record.thread = null;
+                record.tolerance = null;
+                setFaceVertexColor(faceId, DEFAULT_COLOR);
+            }
 
             // Also clear heat map if active
             if (typeof removeHeatMap === "function") removeHeatMap();
