@@ -165,97 +165,88 @@ def save_face_meta(face_hash: str, meta: dict, raw: dict = None):
     conn.close()
 
 
-def lookup_face_meta(face_hashes: list[str]) -> dict[str, dict]:
+def lookup_faces_batch(face_hashes: list[str],
+                       face_raws: list[dict],
+                       tol_pos=FUZZY_TOL_POSITION,
+                       tol_area=FUZZY_TOL_AREA,
+                       tol_dim=FUZZY_TOL_DIM) -> dict[str, dict]:
     """
-    Exact hash lookup — fast path for same-kernel round-trips.
-    Returns {hash: meta_dict} for hashes that have stored metadata.
+    Batch lookup using temp table JOIN + indexed fuzzy queries.
+    Returns {hash: meta_dict} for all faces that found a match.
+
+    Strategy 1: Exact hash match via temp table JOIN (no IN clauses).
+    Strategy 2: Fuzzy match via indexed SQL per unique topology signature.
     """
     if not face_hashes:
         return {}
+
     conn = _get_conn()
-    ph = ",".join("?" for _ in face_hashes)
+    result = {}
+
+    # ── 1. Exact hash match (temp table + JOIN) ─────────────────────────
+    conn.execute("CREATE TEMP TABLE _lookup_hashes (h TEXT PRIMARY KEY)")
+    conn.executemany(
+        "INSERT OR IGNORE INTO _lookup_hashes (h) VALUES (?)",
+        [(h,) for h in face_hashes]
+    )
     rows = conn.execute(
-        f"SELECT face_hash, meta_json FROM face_meta WHERE face_hash IN ({ph})",
-        face_hashes,
+        """SELECT fm.face_hash, fm.meta_json
+           FROM face_meta fm
+           JOIN _lookup_hashes lh ON fm.face_hash = lh.h"""
     ).fetchall()
+    conn.execute("DROP TABLE _lookup_hashes")
+    for fh, mj in rows:
+        result[fh] = json.loads(mj)
+
+    # ── 2. Fuzzy match for misses (SQL with topology index) ─────────────
+    # Group unmatched faces by topology signature to minimize queries
+    topo_groups = {}  # (surf_type, n_edges, n_verts) -> [(hash, raw), ...]
+    for h, raw in zip(face_hashes, face_raws):
+        if h in result or raw is None:
+            continue
+        key = (raw["surf_type"], raw["n_edges"], raw["n_verts"])
+        topo_groups.setdefault(key, []).append((h, raw))
+
+    for (surf_type, n_edges, n_verts), faces in topo_groups.items():
+        # One SQL query per topology signature — uses idx_face_topo index
+        candidates = conn.execute(
+            """SELECT face_hash, meta_json, cx, cy, cz, area, dx, dy, dz
+               FROM face_meta
+               WHERE surf_type = ? AND n_edges = ? AND n_verts = ?""",
+            (surf_type, n_edges, n_verts)
+        ).fetchall()
+
+        if not candidates:
+            continue
+
+        for h, raw in faces:
+            best = None
+            best_dist = float("inf")
+
+            for fh, mj, cx, cy, cz, area, dx, dy, dz in candidates:
+                if (abs(cx - raw["cx"]) > tol_pos or
+                    abs(cy - raw["cy"]) > tol_pos or
+                    abs(cz - raw["cz"]) > tol_pos):
+                    continue
+                if abs(area - raw["area"]) > tol_area:
+                    continue
+                if (abs(dx - raw["dx"]) > tol_dim or
+                    abs(dy - raw["dy"]) > tol_dim or
+                    abs(dz - raw["dz"]) > tol_dim):
+                    continue
+
+                dist = math.sqrt(
+                    (cx - raw["cx"])**2 + (cy - raw["cy"])**2 + (cz - raw["cz"])**2
+                    + (area - raw["area"])**2
+                )
+                if dist < best_dist:
+                    best_dist = dist
+                    best = (fh, mj)
+
+            if best:
+                result[h] = json.loads(best[1])
+
     conn.close()
-    return {h: json.loads(m) for h, m in rows}
-
-
-def fuzzy_lookup_face(raw: dict,
-                      tol_pos=FUZZY_TOL_POSITION,
-                      tol_area=FUZZY_TOL_AREA,
-                      tol_dim=FUZZY_TOL_DIM) -> tuple:
-    """
-    Fuzzy match: find a stored face whose geometry is within tolerance.
-
-    Topology (surf_type, n_edges, n_verts) must match EXACTLY.
-    Continuous values (centroid, area, dimensions) use absolute tolerance.
-
-    Returns (face_hash, meta_dict) or (None, None) if no match.
-    """
-    conn = _get_conn()
-    # First filter by exact topology (fast, uses index)
-    candidates = conn.execute(
-        """SELECT face_hash, meta_json, cx, cy, cz, area, dx, dy, dz
-           FROM face_meta
-           WHERE surf_type = ? AND n_edges = ? AND n_verts = ?
-             AND cx BETWEEN ? AND ?
-             AND cy BETWEEN ? AND ?
-             AND cz BETWEEN ? AND ?""",
-        (raw["surf_type"], raw["n_edges"], raw["n_verts"],
-         raw["cx"] - tol_pos, raw["cx"] + tol_pos,
-         raw["cy"] - tol_pos, raw["cy"] + tol_pos,
-         raw["cz"] - tol_pos, raw["cz"] + tol_pos),
-    ).fetchall()
-    conn.close()
-
-    best = None
-    best_dist = float("inf")
-
-    for fh, mj, cx, cy, cz, area, dx, dy, dz in candidates:
-        # Check area tolerance
-        if abs(area - raw["area"]) > tol_area:
-            continue
-        # Check dimension tolerance
-        if (abs(dx - raw["dx"]) > tol_dim or
-            abs(dy - raw["dy"]) > tol_dim or
-            abs(dz - raw["dz"]) > tol_dim):
-            continue
-
-        # Compute distance (for picking the closest match if multiple)
-        dist = math.sqrt(
-            (cx - raw["cx"])**2 + (cy - raw["cy"])**2 + (cz - raw["cz"])**2
-            + (area - raw["area"])**2
-        )
-        if dist < best_dist:
-            best_dist = dist
-            best = (fh, mj)
-
-    if best:
-        return best[0], json.loads(best[1])
-    return None, None
-
-
-def lookup_faces_batch(face_hashes: list[str],
-                       face_raws: list[dict]) -> dict[str, dict]:
-    """
-    Batch lookup: try exact hash first, then fuzzy match for misses.
-    Returns {hash: meta_dict} for all faces that found a match.
-    """
-    # Exact match first
-    result = lookup_face_meta(face_hashes)
-
-    # Fuzzy match for faces that didn't get an exact hit
-    for i, (h, raw) in enumerate(zip(face_hashes, face_raws)):
-        if h in result:
-            continue
-        if raw is None:
-            continue
-        fh, meta = fuzzy_lookup_face(raw)
-        if meta:
-            result[h] = meta
-
     return result
 
 
@@ -271,8 +262,15 @@ def delete_faces(face_hashes: list[str]):
     if not face_hashes:
         return
     conn = _get_conn()
-    ph = ",".join("?" for _ in face_hashes)
-    conn.execute(f"DELETE FROM face_meta WHERE face_hash IN ({ph})", face_hashes)
+    conn.execute("CREATE TEMP TABLE _del_hashes (h TEXT PRIMARY KEY)")
+    conn.executemany(
+        "INSERT OR IGNORE INTO _del_hashes (h) VALUES (?)",
+        [(h,) for h in face_hashes]
+    )
+    conn.execute(
+        "DELETE FROM face_meta WHERE face_hash IN (SELECT h FROM _del_hashes)"
+    )
+    conn.execute("DROP TABLE _del_hashes")
     conn.commit()
     conn.close()
 
